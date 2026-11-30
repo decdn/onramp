@@ -1,0 +1,34 @@
+[advisories]
+version = 2
+ignore = [
+    # paste v1.0.x: unmaintained (RustSec: the author archived the repo).
+    # Build-time proc-macro only, no runtime code. Transitive via
+    # alloy-primitives. No fixed release exists.
+    "RUSTSEC-2024-0436",
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+# The crate's dev-dependency on itself, for the `test-support` feature.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

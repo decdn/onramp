@@ -1,0 +1,104 @@
+[package]
+name = "onramp"
+description = "Reference onramp for deCDN sponsored downloads: a gate page, the installers, and the hand-off to a `decdn sponsor` signer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/decdn/onramp"
+readme = "README.md"
+# A reference app to fork and edit, not a library to depend on.
+publish = false
+
+[workspace]
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1", features = ["serde"] }
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+# `rustls-no-provider`, not `rustls`: the latter compiles in aws-lc-rs.
+# reqwest then panics in `Client::build` until a process-wide rustls provider
+# is installed; `tls::install_crypto_provider` installs ring.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "json",
+    # Turnstile siteverify takes a form body.
+    "form",
+] }
+# TLS for reqwest: ring. `default-features = false`, because rustls's default
+# is aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+
+[features]
+# `test_support`: a fake signer, a fake Turnstile siteverify, and a ready
+# `AppState` over both, for this crate's integration tests.
+test-support = []
+
+[dev-dependencies]
+onramp = { path = ".", features = ["test-support"] }
+serde_json = "1"
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+elided_lifetimes_in_paths = "warn"
+unreachable_pub = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Anti-panic: a public server answers every request, whatever it holds.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+# Numeric safety (payment amounts). A narrowing or sign-changing cast needs a
+# per-site `#[expect]` saying why it cannot lose data.
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+
+# No stray output or scaffolding: log with `tracing`.
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Code quality
+cognitive_complexity = "warn"
+needless_pass_by_value = "warn"
+missing_const_for_fn = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+trivially_copy_pass_by_ref = "warn"
+unused_self = "warn"
+
+# Pedantic relaxations
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+assert_is_empty = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

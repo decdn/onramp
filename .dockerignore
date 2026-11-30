@@ -1,0 +1,7 @@
+# The build reads the manifests, src/ and assets/ only.
+target/
+.git/
+.github/
+deploy/
+**/*.env
+**/*.md

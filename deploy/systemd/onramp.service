@@ -1,0 +1,31 @@
+# The onramp as a systemd service, beside a `decdn sponsor` signer on the
+# same host.
+#
+#   install -m 0755 target/release/onramp /usr/local/bin/
+#   install -d -m 0700 /etc/onramp
+#   install -m 0600 signer-token turnstile-secret /etc/onramp/
+#   install -m 0644 onramp.env /etc/onramp/onramp.env
+#   systemctl enable --now onramp
+[Unit]
+Description=onramp: the public onramp in front of a decdn sponsor signer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/onramp
+EnvironmentFile=/etc/onramp/onramp.env
+LoadCredential=signer-token:/etc/onramp/signer-token
+LoadCredential=turnstile-secret:/etc/onramp/turnstile-secret
+Environment=ONRAMP_SIGNER_TOKEN_FILE=%d/signer-token
+Environment=ONRAMP_TURNSTILE_SECRET_FILE=%d/turnstile-secret
+DynamicUser=yes
+# It exits at startup while the signer is unreachable; retry until it is up.
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
