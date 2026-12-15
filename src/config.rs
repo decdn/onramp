@@ -4,12 +4,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use axum::http::HeaderName;
 use clap::{ArgGroup, Parser};
 
 use crate::api::MicroUsdc;
-use crate::gate::SITEVERIFY;
+use crate::gate::{DEFAULT_COST, DEFAULT_WIDGET_URL};
 use crate::net::ClientIpSource;
 use crate::secret::Secret;
 
@@ -131,12 +131,12 @@ fn is_semver(version: &str) -> bool {
         })
 }
 
-/// onramp: the public onramp in front of a `decdn sponsor` signer. Serves
-/// the installers, the gate page, and the API the installers poll.
+/// onramp: the public onramp for deCDN sponsored downloads. Serves the
+/// installers, the gate page, and the API the installers poll, and signs
+/// capabilities with a pool issuer key.
 #[derive(Debug, Parser)]
 #[command(name = "onramp", version)]
-#[command(group(ArgGroup::new("signer_token_src").required(true).args(["signer_token", "signer_token_file"])))]
-#[command(group(ArgGroup::new("turnstile_secret_src").required(true).args(["turnstile_secret", "turnstile_secret_file"])))]
+#[command(group(ArgGroup::new("issuer_password_src").required(true).args(["issuer_password", "issuer_password_file"])))]
 pub struct Args {
     /// Address the HTTP server listens on.
     #[arg(long, env = "ONRAMP_BIND", default_value = "127.0.0.1:8080")]
@@ -146,19 +146,23 @@ pub struct Args {
     #[arg(long, env = "ONRAMP_PUBLIC_URL")]
     pub public_url: String,
 
-    /// Base URL of the `decdn sponsor` signer.
-    #[arg(
-        long,
-        env = "ONRAMP_SIGNER_URL",
-        default_value = "http://127.0.0.1:8090"
-    )]
-    pub signer_url: String,
-    /// The signer's bearer token.
-    #[arg(long, env = "ONRAMP_SIGNER_TOKEN", hide_env_values = true)]
-    pub signer_token: Option<String>,
-    /// File holding the signer token, instead of `--signer-token`.
-    #[arg(long, env = "ONRAMP_SIGNER_TOKEN_FILE")]
-    pub signer_token_file: Option<PathBuf>,
+    /// The pool capabilities draw from (`poolId`, 0x-prefixed 32 bytes).
+    #[arg(long, env = "ONRAMP_POOL_ID")]
+    pub pool_id: B256,
+    /// `PaymentPool` contract address on the payment chain.
+    #[arg(long, env = "ONRAMP_PAYMENT_POOL_ADDR")]
+    pub payment_pool: Address,
+    /// Ethereum keystore of the issuer key (`decdn key-gen`), which the pool
+    /// owner names with `decdn pool set-issuer`.
+    #[arg(long, env = "ONRAMP_ISSUER_KEYSTORE")]
+    pub issuer_keystore: PathBuf,
+    /// The issuer keystore's password.
+    #[arg(long, env = "ONRAMP_ISSUER_PASSWORD", hide_env_values = true)]
+    pub issuer_password: Option<String>,
+    /// File holding the issuer keystore's password, instead of
+    /// `--issuer-password`.
+    #[arg(long, env = "ONRAMP_ISSUER_PASSWORD_FILE")]
+    pub issuer_password_file: Option<PathBuf>,
 
     /// Public JSON-RPC endpoint end users' `decdn` reads the governance
     /// chain through: the chain of the `CapacityBond`.
@@ -168,7 +172,8 @@ pub struct Args {
     #[arg(long, env = "ONRAMP_GOVERNANCE_CHAIN_ID")]
     pub governance_chain_id: u64,
     /// Public JSON-RPC endpoint end users' `decdn` reads and pays the
-    /// payment pool through: the chain of the signer's `PaymentPool`.
+    /// payment pool through. The onramp reads the chain's id and checks its
+    /// issuer key through it at startup.
     #[arg(long, env = "ONRAMP_POOL_RPC_URL")]
     pub pool_rpc_url: String,
     /// `CapacityBond` contract address on the governance chain, for node
@@ -187,19 +192,17 @@ pub struct Args {
     #[arg(long, env = "ONRAMP_BRAND_NAME", default_value = "deCDN")]
     pub brand_name: String,
     /// HTML file to serve as the gate page instead of the built-in one; see
-    /// `assets/turnstile.html` for the placeholders it may use.
+    /// `assets/altcha.html` for the placeholders it may use.
     #[arg(long, env = "ONRAMP_GATE_TEMPLATE")]
     pub gate_template: Option<PathBuf>,
 
-    /// Cloudflare Turnstile server-side secret.
-    #[arg(long, env = "ONRAMP_TURNSTILE_SECRET", hide_env_values = true)]
-    pub turnstile_secret: Option<String>,
-    /// File holding the Turnstile secret, instead of `--turnstile-secret`.
-    #[arg(long, env = "ONRAMP_TURNSTILE_SECRET_FILE")]
-    pub turnstile_secret_file: Option<PathBuf>,
-    /// Cloudflare Turnstile sitekey, shown in the gate page.
-    #[arg(long, env = "ONRAMP_TURNSTILE_SITEKEY")]
-    pub turnstile_sitekey: String,
+    /// PBKDF2 iterations per attempt of the ALTCHA proof of work. A browser
+    /// makes about 256 attempts on average.
+    #[arg(long, env = "ONRAMP_ALTCHA_COST", default_value_t = DEFAULT_COST)]
+    pub altcha_cost: u32,
+    /// The ALTCHA widget script the gate page loads.
+    #[arg(long, env = "ONRAMP_ALTCHA_WIDGET_URL", default_value = DEFAULT_WIDGET_URL)]
+    pub altcha_widget_url: String,
 
     /// Header the trusted reverse proxy in front of the onramp puts the
     /// client's address in (e.g. `CF-Connecting-IP`, `X-Forwarded-For`; of a
@@ -234,20 +237,14 @@ pub struct Args {
     pub decdn_sums_sha256: String,
 }
 
-/// The Turnstile gate's settings.
-#[derive(Debug, Clone)]
-pub struct TurnstileConfig {
-    /// Server-side secret for Cloudflare's siteverify call, from
-    /// `ONRAMP_TURNSTILE_SECRET` or `ONRAMP_TURNSTILE_SECRET_FILE`.
-    pub secret: Secret,
-    /// Letters, digits, `_` and `-` only: it is interpolated into the page.
-    pub sitekey: String,
-    /// The host of `ONRAMP_PUBLIC_URL`: the only hostname siteverify may
-    /// report for a token the gate accepts.
-    pub expected_hostname: String,
-    /// The siteverify endpoint: Cloudflare's ([`SITEVERIFY`]), or a fake in
-    /// tests.
-    pub siteverify_url: String,
+/// The ALTCHA gate's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltchaConfig {
+    /// PBKDF2 iterations per attempt (`ONRAMP_ALTCHA_COST`); above zero.
+    pub cost: u32,
+    /// The widget script the gate page loads (`ONRAMP_ALTCHA_WIDGET_URL`): an
+    /// http(s) URL, or a path on the onramp's host.
+    pub widget_url: String,
 }
 
 /// Resolved configuration.
@@ -257,18 +254,23 @@ pub struct OnrampConfig {
     pub bind: SocketAddr,
     /// This onramp's own public base URL, baked into the installers.
     pub public_url: String,
-    /// Base URL of the signer (`ONRAMP_SIGNER_URL`).
-    pub signer_url: String,
-    /// Bearer token for the signer's API, from `ONRAMP_SIGNER_TOKEN` or
-    /// `ONRAMP_SIGNER_TOKEN_FILE`.
-    pub signer_token: Secret,
+    /// The pool capabilities draw from (`ONRAMP_POOL_ID`).
+    pub pool_id: B256,
+    /// The `PaymentPool` contract (`ONRAMP_PAYMENT_POOL_ADDR`).
+    pub payment_pool: Address,
+    /// The issuer key's keystore (`ONRAMP_ISSUER_KEYSTORE`), decrypted at
+    /// startup.
+    pub issuer_keystore: PathBuf,
+    /// The keystore's password, from `ONRAMP_ISSUER_PASSWORD` or
+    /// `ONRAMP_ISSUER_PASSWORD_FILE`.
+    pub issuer_password: Secret,
     /// Public governance-chain RPC URL handed to end users
     /// (`ONRAMP_GOVERNANCE_RPC_URL`).
     pub governance_rpc_url: String,
     /// EIP-155 id of the governance chain (`ONRAMP_GOVERNANCE_CHAIN_ID`).
     pub governance_chain_id: u64,
-    /// Public payment-chain RPC URL handed to end users
-    /// (`ONRAMP_POOL_RPC_URL`).
+    /// Public payment-chain RPC URL handed to end users, and read by the
+    /// onramp at startup (`ONRAMP_POOL_RPC_URL`).
     pub pool_rpc_url: String,
     /// `CapacityBond` contract address handed to end users for node
     /// discovery and signature checks (`ONRAMP_CAPACITY_BOND_ADDR`).
@@ -282,8 +284,8 @@ pub struct OnrampConfig {
     pub brand_name: String,
     /// The gate page template, read at startup; `None` is the built-in one.
     pub gate_template: Option<String>,
-    /// The Turnstile gate's settings.
-    pub turnstile: TurnstileConfig,
+    /// The ALTCHA gate's settings.
+    pub altcha: AltchaConfig,
     /// Where the requester's address comes from: the TCP peer, or the
     /// `ONRAMP_CLIENT_IP_HEADER` a trusted proxy sets.
     pub client_ip: ClientIpSource,
@@ -312,9 +314,9 @@ impl OnrampConfig {
     /// # Errors
     ///
     /// A secret or template file cannot be read, a URL is malformed or carries
-    /// characters the installer scripts can't hold, the sitekey isn't a
-    /// plain token, a gate template lacks `{{ACTION}}` or `{{CDATA}}`, a
-    /// capability term is zero, or a release pin is malformed.
+    /// characters the installer scripts can't hold, a gate template lacks
+    /// `{{CHALLENGE_URL}}`, a capability term or the ALTCHA cost is zero, or a
+    /// release pin is malformed.
     pub fn from_args(args: Args) -> anyhow::Result<Self> {
         let releases_base = base_url("ONRAMP_RELEASES_BASE", &args.releases_base)?;
         anyhow::ensure!(
@@ -334,50 +336,37 @@ impl OnrampConfig {
                     .map_err(|e| anyhow::anyhow!("ONRAMP_GATE_TEMPLATE {}: {e}", path.display()))
             })
             .transpose()?;
-        let sitekey = args.turnstile_sitekey;
+        // The challenge URL names the download key, which the gate signs into
+        // the challenge: a page without it cannot fund the key it was opened
+        // for.
         anyhow::ensure!(
-            !sitekey.is_empty()
-                && sitekey
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-            "ONRAMP_TURNSTILE_SITEKEY must be letters, digits, '_' and '-'"
+            gate_template
+                .as_deref()
+                .is_none_or(|t| t.contains("{{CHALLENGE_URL}}")),
+            "ONRAMP_GATE_TEMPLATE must set challenge=\"{{{{CHALLENGE_URL}}}}\" on the \
+             ALTCHA widget, or no challenge names the download key"
         );
-        // Siteverify reports the widget's `data-action` and `data-cdata`, and
-        // the gate refuses every token whose action is not its own or whose
-        // cdata names another client.
-        for (placeholder, attr) in [("{{ACTION}}", "action"), ("{{CDATA}}", "cdata")] {
-            anyhow::ensure!(
-                gate_template
-                    .as_deref()
-                    .is_none_or(|t| t.contains(placeholder)),
-                "ONRAMP_GATE_TEMPLATE must set data-{attr}=\"{placeholder}\" on the \
-                 Turnstile widget, or the gate refuses every token"
-            );
-        }
-        // A browser reaches the gate page at this host, so it is the hostname
-        // Turnstile reports for the widget's token.
-        let expected_hostname = reqwest::Url::parse(&public_url)?
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("ONRAMP_PUBLIC_URL has no hostname"))?
-            .to_owned();
-        let turnstile = TurnstileConfig {
-            secret: Secret::resolve(
-                "ONRAMP_TURNSTILE_SECRET",
-                args.turnstile_secret,
-                args.turnstile_secret_file.as_deref(),
-            )?,
-            sitekey,
-            expected_hostname,
-            siteverify_url: SITEVERIFY.to_owned(),
-        };
+        anyhow::ensure!(
+            args.altcha_cost > 0,
+            "ONRAMP_ALTCHA_COST must be above zero"
+        );
+        let widget_url = args.altcha_widget_url;
+        anyhow::ensure!(
+            widget_url.starts_with('/')
+                || reqwest::Url::parse(&widget_url)
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
+            "ONRAMP_ALTCHA_WIDGET_URL must be an http(s) URL or a path starting with '/'"
+        );
         Ok(Self {
             bind: args.bind,
             public_url,
-            signer_url: args.signer_url,
-            signer_token: Secret::resolve(
-                "ONRAMP_SIGNER_TOKEN",
-                args.signer_token,
-                args.signer_token_file.as_deref(),
+            pool_id: args.pool_id,
+            payment_pool: args.payment_pool,
+            issuer_keystore: args.issuer_keystore,
+            issuer_password: Secret::resolve(
+                "ONRAMP_ISSUER_PASSWORD",
+                args.issuer_password,
+                args.issuer_password_file.as_deref(),
             )?,
             governance_rpc_url: script_safe_url(
                 "ONRAMP_GOVERNANCE_RPC_URL",
@@ -388,7 +377,10 @@ impl OnrampConfig {
             capacity_bond: args.capacity_bond,
             spending_cap: args.spending_cap,
             ttl_secs: args.ttl_secs,
-            turnstile,
+            altcha: AltchaConfig {
+                cost: args.altcha_cost,
+                widget_url,
+            },
             brand_name: args.brand_name,
             gate_template,
             client_ip: args

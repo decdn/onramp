@@ -15,12 +15,9 @@ fn micro_usdc_is_a_bare_integer_on_the_wire() {
 fn codes_are_snake_case_and_unknown_ones_parse() {
     let all = [
         ErrorCode::BadRequest,
-        ErrorCode::Zero,
-        ErrorCode::Unauthorized,
         ErrorCode::GateFailed,
         ErrorCode::RateLimited,
         ErrorCode::Internal,
-        ErrorCode::Upstream,
     ];
     for code in all {
         assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));

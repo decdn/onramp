@@ -1,63 +1,40 @@
-# The onramp beside a `decdn sponsor` signer on one host. From deploy/:
+# The onramp. From deploy/:
 #
 #   cp onramp.env.example onramp.env   # edit
-#   cp signer.env.example signer.env   # edit
 #   umask 077   # so the secrets below are created private (0600)
-#   mkdir -p secrets && openssl rand -hex 32 > secrets/signer-token
-#   # secrets/turnstile-secret: your Turnstile secret key
-#   # secrets/treasury-keystore.json, secrets/treasury-password: the key that
-#   # owns your pool (see `decdn sponsor --help`)
+#   mkdir -p secrets
+#   # secrets/issuer-keystore.json, secrets/issuer-password: the onramp's
+#   #   issuer key (`decdn key-gen`), which the pool owner names with
+#   #   `decdn pool set-issuer`. It holds no funds.
 #   chmod 700 secrets && chmod 600 secrets/*
-#   sudo chown -R 1000 secrets   # both images run as uid 1000
+#   sudo chown -R 1000 secrets   # the image runs as uid 1000
 #   docker compose up -d --build
 #
 # Only the onramp is published, and only on localhost: put a TLS reverse
 # proxy in front of it and set ONRAMP_PUBLIC_URL to the address users reach.
-# The signer stays on the compose network.
+# The pool keeper is a deployment of its own (keeper/), best on another
+# host, and the pool owner's key is on neither.
 
 services:
-  signer:
-    image: ghcr.io/decdn/decdn:${DECDN_TAG:-latest}
-    env_file: signer.env
-    # The image's entrypoint is `decdn`. The flags below are illustrative:
-    # check `decdn sponsor --help` for the release you run.
-    command:
-      - sponsor
-      - --listen=0.0.0.0:8090
-      - --token-file=/run/secrets/signer-token
-      - --keystore=/run/secrets/treasury-keystore.json
-      - --keystore-password-file=/run/secrets/treasury-password
-    secrets:
-      - signer-token
-      - treasury-keystore.json
-      - treasury-password
-    restart: unless-stopped
-
   onramp:
     build: ..
     image: onramp:local
     env_file: onramp.env
     environment:
       ONRAMP_BIND: 0.0.0.0:8080
-      ONRAMP_SIGNER_URL: http://signer:8090
-      ONRAMP_SIGNER_TOKEN_FILE: /run/secrets/signer-token
-      ONRAMP_TURNSTILE_SECRET_FILE: /run/secrets/turnstile-secret
+      ONRAMP_ISSUER_KEYSTORE: /run/secrets/issuer-keystore.json
+      ONRAMP_ISSUER_PASSWORD_FILE: /run/secrets/issuer-password
     secrets:
-      - signer-token
-      - turnstile-secret
+      - issuer-keystore.json
+      - issuer-password
     ports:
       - "127.0.0.1:8080:8080"
-    depends_on:
-      - signer
-    # The onramp exits at startup while the signer is unreachable.
+    # The onramp exits at startup while the payment-chain RPC is unreachable
+    # or its key is not an issuer of the pool.
     restart: unless-stopped
 
 secrets:
-  signer-token:
-    file: secrets/signer-token
-  turnstile-secret:
-    file: secrets/turnstile-secret
-  treasury-keystore.json:
-    file: secrets/treasury-keystore.json
-  treasury-password:
-    file: secrets/treasury-password
+  issuer-keystore.json:
+    file: secrets/issuer-keystore.json
+  issuer-password:
+    file: secrets/issuer-password

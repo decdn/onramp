@@ -1,5 +1,5 @@
-//! The onramp's HTTP contract, against a fake signer and siteverify served
-//! over real HTTP.
+//! The onramp's HTTP contract, over a fake payment-chain RPC and a real
+//! ALTCHA gate and issuer.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,10 +17,13 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use onramp::api::{ErrorBody, ErrorCode, MicroUsdc};
+use onramp::gate::Challenge;
+use onramp::issuer::{IssuedCapability, Terms};
 use onramp::net::ClientIpSource;
-use onramp::signer::{IssueRequest, IssuedCapability};
+use onramp::state::AppState;
 use onramp::test_support::{
-    FakeOptions, SignerMode, app_state_with_fakes, app_state_with_options, test_config, test_info,
+    FakeOptions, TEST_PAYMENT_POOL, TEST_POOL_CHAIN_ID, app_state_with_fakes,
+    app_state_with_options, proof_for, solve, test_config,
 };
 use onramp::time::{Clock, FixedClock, SystemClock};
 use serde_json::{Value, json};
@@ -62,9 +65,9 @@ fn fund_req(body: &Value) -> Request<Body> {
         .unwrap()
 }
 
-/// Fund `CLIENT` with a token the fake siteverify accepts for it.
-fn fund() -> Request<Body> {
-    fund_req(&json!({ "client": CLIENT, "proof": CLIENT }))
+/// Fund `CLIENT` with a fresh proof that passes `state`'s gate.
+fn fund(state: &AppState) -> Request<Body> {
+    fund_req(&json!({ "client": CLIENT, "proof": proof_for(state, client()) }))
 }
 
 fn poll() -> Request<Body> {
@@ -77,9 +80,16 @@ fn error_code(v: &Value) -> ErrorCode {
         .error
 }
 
+/// A state and the router over it; the state stays to mint proofs.
+async fn app() -> (AppState, Router) {
+    let state = app_state_with_fakes().await;
+    let app = onramp::http::router(state.clone());
+    (state, app)
+}
+
 #[tokio::test]
 async fn healthz_ok() {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (_, app) = app().await;
     let (s, v) = send_json(&app, get("/healthz")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v, json!({"ok": true}));
@@ -89,13 +99,14 @@ async fn healthz_ok() {
 /// route the onramp does not serve.
 #[tokio::test]
 async fn every_response_forbids_framing() {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (state, app) = app().await;
     for req in [
         get("/healthz"),
         get(&format!("/fund?client={CLIENT}")),
+        get(&format!("/v1/altcha?client={CLIENT}")),
         get("/decdn.sh"),
         poll(),
-        fund(),
+        fund(&state),
         get("/no-such-route"),
     ] {
         let uri = req.uri().clone();
@@ -111,14 +122,79 @@ async fn every_response_forbids_framing() {
 }
 
 #[tokio::test]
+async fn the_onramp_serves_the_widget_the_gate_page_loads() {
+    let (_, app) = app().await;
+    let page =
+        String::from_utf8(send(&app, get(&format!("/fund?client={CLIENT}"))).await.1).unwrap();
+    assert!(
+        page.contains(&format!("src=\"{}\"", onramp::api::routes::WIDGET)),
+        "{page}"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(get(onramp::api::routes::WIDGET))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let headers = resp.headers();
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert!(
+        headers
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body, onramp::gate::WIDGET_JS.as_bytes());
+}
+
+#[tokio::test]
+async fn the_challenge_names_the_client_and_is_never_cached() {
+    let (_, app) = app().await;
+    let resp = app
+        .clone()
+        .oneshot(get(&format!("/v1/altcha?client={CLIENT}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let challenge: Challenge = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(challenge.parameters.data.client, client());
+}
+
+#[tokio::test]
+async fn a_solved_challenge_from_the_route_funds_the_client() {
+    let (_, app) = app().await;
+    let (_, v) = send_json(&app, get(&format!("/v1/altcha?client={CLIENT}"))).await;
+    let challenge: Challenge = serde_json::from_value(v).unwrap();
+    let (s, v) = send_json(
+        &app,
+        fund_req(&json!({ "client": CLIENT, "proof": solve(&challenge) })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["token"].as_str().unwrap().starts_with("dcap1:"));
+}
+
+#[tokio::test]
 async fn fund_issues_a_token_the_poll_then_returns() {
-    let (state, fakes) = app_state_with_options(FakeOptions::default()).await;
-    let app = onramp::http::router(state);
+    let (state, app) = app().await;
 
     let (s, v) = send_json(&app, poll()).await;
     assert_eq!((s, v), (StatusCode::NO_CONTENT, Value::Null));
 
-    let (s, v) = send_json(&app, fund()).await;
+    let (s, v) = send_json(&app, fund(&state)).await;
     assert_eq!(s, StatusCode::OK);
     let token = v["token"].as_str().unwrap().to_owned();
     assert!(token.starts_with("dcap1:"));
@@ -130,47 +206,62 @@ async fn fund_issues_a_token_the_poll_then_returns() {
     assert_eq!(v["token"].as_str(), Some(token.as_str()));
     assert_eq!(v["expiry"].as_u64(), Some(expiry));
 
-    // A second fund is idempotent: the same token, no second signer call.
-    let (s, v) = send_json(&app, fund()).await;
+    // A second fund is idempotent: the same token, no second signature.
+    let (s, v) = send_json(&app, fund(&state)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["token"].as_str(), Some(token.as_str()));
-    assert_eq!(fakes.signer.issued_count(), 1);
+    assert_eq!(state.issuer.issued(), 1);
 }
 
 #[tokio::test]
-async fn a_refused_gate_is_403_gate_failed() {
-    let (state, fakes) = app_state_with_options(FakeOptions {
-        gate_passes: false,
-        ..FakeOptions::default()
-    })
+async fn a_refused_proof_is_403_gate_failed() {
+    let (state, app) = app().await;
+    let (s, v) = send_json(
+        &app,
+        fund_req(&json!({ "client": CLIENT, "proof": "nope" })),
+    )
     .await;
-    let app = onramp::http::router(state);
-    let (s, v) = send_json(&app, fund()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(error_code(&v), ErrorCode::GateFailed);
-    assert_eq!(fakes.signer.issued_count(), 0);
+    assert_eq!(state.issuer.issued(), 0);
 }
 
-/// A token solved on the page for another key does not fund this one.
+/// A challenge solved for another key does not fund this one.
 #[tokio::test]
-async fn a_token_for_another_key_is_403_gate_failed() {
-    let (state, fakes) = app_state_with_options(FakeOptions::default()).await;
-    let app = onramp::http::router(state);
-    let other = Address::repeat_byte(0xbb).to_string();
+async fn a_proof_for_another_key_is_403_gate_failed() {
+    let (state, app) = app().await;
+    let other = proof_for(&state, Address::repeat_byte(0xbb));
     let (s, v) = send_json(&app, fund_req(&json!({ "client": CLIENT, "proof": other }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(error_code(&v), ErrorCode::GateFailed);
-    assert_eq!(fakes.signer.issued_count(), 0);
+    assert_eq!(state.issuer.issued(), 0);
+}
+
+/// A proof passes once: replayed after the hand-off is gone, it signs
+/// nothing new.
+#[tokio::test]
+async fn a_replayed_proof_is_403_gate_failed() {
+    let (state, app) = app().await;
+    let proof = proof_for(&state, client());
+    let req = || fund_req(&json!({ "client": CLIENT, "proof": proof }));
+    assert_eq!(send(&app, req()).await.0, StatusCode::OK);
+    state.grants.sweep(u64::MAX);
+    let (s, v) = send_json(&app, req()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(error_code(&v), ErrorCode::GateFailed);
+    assert_eq!(state.issuer.issued(), 1);
 }
 
 #[tokio::test]
 async fn malformed_requests_are_400_bad_request() {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (_, app) = app().await;
     for req in [
         fund_req(&json!({ "client": "0xnope", "proof": "ok" })),
         fund_req(&json!({ "client": CLIENT })),
         get("/v1/capability?client=%3Cscript%3E"),
         get("/v1/capability"),
+        get("/v1/altcha?client=%3Cscript%3E"),
+        get("/v1/altcha"),
         get("/fund?client=%3Cscript%3E"),
     ] {
         let uri = req.uri().clone();
@@ -182,20 +273,20 @@ async fn malformed_requests_are_400_bad_request() {
 
 #[tokio::test]
 async fn fund_page_is_the_gate_page_for_the_client() {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (_, app) = app().await;
     let (s, body) = send(&app, get(&format!("/fund?client={CLIENT}"))).await;
     assert_eq!(s, StatusCode::OK);
     let html = String::from_utf8(body).unwrap();
-    assert!(html.contains("data-sitekey=\"TEST_SITEKEY\""), "{html}");
+    assert!(html.contains("<altcha-widget"), "{html}");
     assert!(
-        html.contains(&format!("data-cdata=\"{}\"", client())),
+        html.contains(&format!("challenge=\"/v1/altcha?client={}\"", client())),
         "{html}"
     );
 }
 
 #[tokio::test]
 async fn an_expired_capability_reads_as_absent_and_is_reissued() {
-    let (mut state, fakes) = app_state_with_options(FakeOptions::default()).await;
+    let (mut state, _) = app_state_with_options(FakeOptions::default()).await;
     let now = SystemClock.now_unix();
     let clock = Arc::new(FixedClock::new(now));
     state.clock = clock.clone();
@@ -208,7 +299,7 @@ async fn an_expired_capability_reads_as_absent_and_is_reissued() {
         },
         now,
     );
-    let app = onramp::http::router(state);
+    let app = onramp::http::router(state.clone());
     let (s, v) = send_json(&app, poll()).await;
     assert_eq!(
         (s, v["token"].as_str()),
@@ -218,85 +309,53 @@ async fn an_expired_capability_reads_as_absent_and_is_reissued() {
     clock.advance(10);
     let (s, _) = send_json(&app, poll()).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    let (s, v) = send_json(&app, fund()).await;
+    let (s, v) = send_json(&app, fund(&state)).await;
     assert_eq!(s, StatusCode::OK);
     assert_ne!(v["token"].as_str(), Some("dcap1:STALE"));
-    assert_eq!(fakes.signer.issued_count(), 1);
-}
-
-/// A rejected request (a wrong token) is the onramp's own misconfiguration,
-/// answered `500`; a failing or unreachable signer is `502`.
-#[tokio::test]
-async fn fund_maps_signer_outcomes() {
-    for (mode, status, code) in [
-        (
-            SignerMode::Unauthorized,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-        ),
-        (
-            SignerMode::Internal,
-            StatusCode::BAD_GATEWAY,
-            ErrorCode::Upstream,
-        ),
-    ] {
-        let (state, fakes) = app_state_with_options(FakeOptions::default()).await;
-        fakes.signer.set_mode(mode);
-        let app = onramp::http::router(state);
-        let (s, v) = send_json(&app, fund()).await;
-        assert_eq!(s, status, "{mode:?}");
-        assert_eq!(error_code(&v), code, "{mode:?}");
-        let (s, _) = send_json(&app, poll()).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "nothing held after {mode:?}");
-    }
-
-    let (mut state, _) = app_state_with_options(FakeOptions::default()).await;
-    state.signer =
-        onramp::signer::SignerClient::new("http://127.0.0.1:1", "t".into(), reqwest::Client::new());
-    let app = onramp::http::router(state);
-    let (s, v) = send_json(&app, fund()).await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY);
-    assert_eq!(error_code(&v), ErrorCode::Upstream);
+    assert_eq!(state.issuer.issued(), 1);
 }
 
 #[tokio::test]
-async fn fund_asks_the_signer_for_the_configured_terms() {
+async fn fund_signs_the_configured_terms() {
     let mut config = test_config();
     config.spending_cap = MicroUsdc(1_000_000);
     config.ttl_secs = 3_600;
-    let (state, fakes) = app_state_with_options(FakeOptions {
+    let (mut state, _) = app_state_with_options(FakeOptions {
         config,
         ..FakeOptions::default()
     })
     .await;
-    let app = onramp::http::router(state);
-    let before = SystemClock.now_unix();
-    let (s, v) = send_json(&app, fund()).await;
+    let now = SystemClock.now_unix();
+    state.clock = Arc::new(FixedClock::new(now));
+    let app = onramp::http::router(state.clone());
+    let (s, v) = send_json(&app, fund(&state)).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        fakes.signer.last_request().unwrap(),
-        IssueRequest {
-            signer: client(),
-            spending_cap: MicroUsdc(1_000_000),
-            ttl_secs: 3_600,
-        }
-    );
-    let expiry = v["expiry"].as_u64().unwrap();
-    assert!(
-        (before + 3_600..before + 3_700).contains(&expiry),
-        "{expiry}"
-    );
+    assert_eq!(v["expiry"].as_u64(), Some(now + 3_600));
+    // ECDSA here is deterministic (RFC 6979): the same terms sign the same
+    // token.
+    let expected = state
+        .issuer
+        .issue(
+            client(),
+            Terms {
+                spending_cap: MicroUsdc(1_000_000),
+                ttl_secs: 3_600,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(v["token"].as_str(), Some(expected.token.as_str()));
 }
 
 #[tokio::test]
 async fn the_profile_is_not_served_separately() {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (_, app) = app().await;
     let (s, _) = send(&app, get("/v1/profile")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 async fn installer(path: &str) -> String {
-    let app = onramp::http::router(app_state_with_fakes().await);
+    let (_, app) = app().await;
     let (s, body) = send(&app, get(path)).await;
     assert_eq!(s, StatusCode::OK);
     let body = String::from_utf8(body).unwrap();
@@ -304,11 +363,10 @@ async fn installer(path: &str) -> String {
     body
 }
 
-/// The values each installer carries (`test_config` and the signer's
-/// `test_info`): this onramp, the pinned decdn release, and the download
+/// The values each installer carries (`test_config` and the fake RPC's
+/// chain id): this onramp, the pinned decdn release, and the download
 /// profile.
 fn expected() -> [(&'static str, String); 11] {
-    let info = test_info();
     let bond = Address::repeat_byte(0x33).to_string();
     [
         ("ONRAMP_URL", "https://up.example.org".into()),
@@ -322,9 +380,9 @@ fn expected() -> [(&'static str, String); 11] {
             "https://governance-rpc.example".into(),
         ),
         ("CAPACITY_BOND", bond),
-        ("POOL_CHAIN_ID", info.chain_id.to_string()),
-        ("POOL_RPC_URL", "https://rpc.example".into()),
-        ("PAYMENT_POOL", info.payment_pool.to_string()),
+        ("POOL_CHAIN_ID", TEST_POOL_CHAIN_ID.to_string()),
+        ("POOL_RPC_URL", String::new()),
+        ("PAYMENT_POOL", TEST_PAYMENT_POOL.to_string()),
     ]
 }
 
@@ -339,22 +397,34 @@ fn ps1_name(sh: &str) -> String {
 }
 
 #[tokio::test]
-async fn decdn_sh_is_rendered_with_the_signers_chain_and_pool() {
+async fn decdn_sh_is_rendered_with_the_pools_chain_and_contract() {
     let body = installer("/decdn.sh").await;
     assert!(body.starts_with("#!/bin/sh"));
     for (name, value) in expected() {
-        let line = format!("{name}=\"{value}\"");
-        assert!(body.lines().any(|l| l == line), "{line}");
+        // The pool RPC URL is the fake's ephemeral one.
+        let found = if value.is_empty() {
+            body.lines()
+                .any(|l| l.starts_with(&format!("{name}=\"http://127.0.0.1:")))
+        } else {
+            body.lines().any(|l| l == format!("{name}=\"{value}\""))
+        };
+        assert!(found, "{name}={value}");
     }
 }
 
 #[tokio::test]
-async fn decdn_ps1_is_rendered_with_the_signers_chain_and_pool() {
+async fn decdn_ps1_is_rendered_with_the_pools_chain_and_contract() {
     let body = installer("/decdn.ps1").await;
     assert!(body.contains("-pc-windows-msvc"));
     for (name, value) in expected() {
-        let line = format!("${} = '{value}'", ps1_name(name));
-        assert!(body.lines().any(|l| l.trim() == line), "{line}");
+        let var = format!("${} = '", ps1_name(name));
+        let found = if value.is_empty() {
+            body.lines()
+                .any(|l| l.trim().starts_with(&format!("{var}http://127.0.0.1:")))
+        } else {
+            body.lines().any(|l| l.trim() == format!("{var}{value}'"))
+        };
+        assert!(found, "{name}={value}");
     }
 }
 
@@ -365,40 +435,39 @@ fn from_peer(mut req: Request<Body>, ip: &str) -> Request<Body> {
 }
 
 #[tokio::test]
-async fn fund_and_poll_are_rate_limited_per_client_address() {
+async fn fund_poll_and_challenge_are_rate_limited_per_client_address() {
     let mut config = test_config();
     config.fund_rate_per_min = 1;
     config.poll_rate_per_min = 2;
-    let (state, fakes) = app_state_with_options(FakeOptions {
+    let (state, _) = app_state_with_options(FakeOptions {
         config,
         ..FakeOptions::default()
     })
     .await;
-    let app = onramp::http::router(state);
+    let app = onramp::http::router(state.clone());
 
     assert_eq!(
-        send(&app, from_peer(fund(), "203.0.113.1")).await.0,
+        send(&app, from_peer(fund(&state), "203.0.113.1")).await.0,
         StatusCode::OK
     );
-    let (s, v) = send_json(&app, from_peer(fund(), "203.0.113.1")).await;
+    let (s, v) = send_json(&app, from_peer(fund(&state), "203.0.113.1")).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(error_code(&v), ErrorCode::RateLimited);
     assert_eq!(
-        send(&app, from_peer(fund(), "203.0.113.2")).await.0,
+        send(&app, from_peer(fund(&state), "203.0.113.2")).await.0,
         StatusCode::OK
     );
-    assert_eq!(
-        fakes.siteverify.last_ip(),
-        Some("203.0.113.2".parse().unwrap()),
-        "the gate sees the client's address"
-    );
 
-    for _ in 0..2 {
-        assert_eq!(
-            send(&app, from_peer(poll(), "203.0.113.1")).await.0,
-            StatusCode::OK
-        );
-    }
+    // Polls and challenges share one budget per address.
+    assert_eq!(
+        send(&app, from_peer(poll(), "203.0.113.1")).await.0,
+        StatusCode::OK
+    );
+    let challenge = get(&format!("/v1/altcha?client={CLIENT}"));
+    assert_eq!(
+        send(&app, from_peer(challenge, "203.0.113.1")).await.0,
+        StatusCode::OK
+    );
     assert_eq!(
         send(&app, from_peer(poll(), "203.0.113.1")).await.0,
         StatusCode::TOO_MANY_REQUESTS
@@ -410,18 +479,18 @@ async fn the_client_address_can_come_from_a_proxy_header() {
     let mut config = test_config();
     config.client_ip = ClientIpSource::Header("x-forwarded-for".parse().unwrap());
     config.fund_rate_per_min = 1;
-    let (state, fakes) = app_state_with_options(FakeOptions {
+    let (state, _) = app_state_with_options(FakeOptions {
         config,
         ..FakeOptions::default()
     })
     .await;
-    let app = onramp::http::router(state);
+    let app = onramp::http::router(state.clone());
 
     // The proxy appends the real peer; whatever the client put before it is
     // ignored, so a spoofed left-hand address neither names the client nor
     // buys it a fresh rate-limit budget.
     for spoofed in ["192.0.2.1", "192.0.2.2"] {
-        let mut req = from_peer(fund(), "10.0.0.1");
+        let mut req = from_peer(fund(&state), "10.0.0.1");
         req.headers_mut().insert(
             "x-forwarded-for",
             format!("{spoofed}, 198.51.100.9").parse().unwrap(),
@@ -429,10 +498,6 @@ async fn the_client_address_can_come_from_a_proxy_header() {
         let status = send(&app, req).await.0;
         if spoofed == "192.0.2.1" {
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(
-                fakes.siteverify.last_ip(),
-                Some("198.51.100.9".parse().unwrap())
-            );
         } else {
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         }
@@ -440,11 +505,11 @@ async fn the_client_address_can_come_from_a_proxy_header() {
 
     // Without the header, the TCP peer is the client: still limited.
     assert_eq!(
-        send(&app, from_peer(fund(), "10.0.0.7")).await.0,
+        send(&app, from_peer(fund(&state), "10.0.0.7")).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        send(&app, from_peer(fund(), "10.0.0.7")).await.0,
+        send(&app, from_peer(fund(&state), "10.0.0.7")).await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
 }

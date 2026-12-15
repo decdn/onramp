@@ -1,5 +1,7 @@
 //! HTTP surface: `/healthz`, `/decdn.sh` + `/decdn.ps1`, `/fund` (gate
-//! page), `/v1/fund` (issue), `/v1/capability` (poll for the issued token).
+//! page), `/assets/altcha-*.min.js` (the gate's widget), `/v1/altcha` (the
+//! gate's challenge), `/v1/fund` (issue),
+//! `/v1/capability` (poll for the issued token).
 
 pub mod capability;
 pub mod fund;
@@ -22,6 +24,8 @@ pub fn router(state: AppState) -> Router {
         .route(routes::INSTALL_SH, get(install_sh))
         .route(routes::INSTALL_PS1, get(install_ps1))
         .route(routes::FUND_PAGE, get(fund::page))
+        .route(routes::ALTCHA, get(fund::challenge))
+        .route(routes::WIDGET, get(widget))
         .route(routes::FUND, post(fund::submit))
         .route(routes::CAPABILITY, get(capability::get))
         .layer(axum::middleware::map_response(deny_framing))
@@ -50,6 +54,17 @@ fn script(body: &str, content_type: &'static str) -> Response {
     let mut resp = body.to_owned().into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp
+}
+
+/// The vendored ALTCHA widget. Its path names its release, so it is cached
+/// as immutable.
+async fn widget() -> Response {
+    let mut resp = script(crate::gate::WIDGET_JS, "text/javascript; charset=utf-8");
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
     resp
 }
 

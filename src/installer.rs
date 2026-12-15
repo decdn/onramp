@@ -23,12 +23,12 @@ pub struct Profile {
     /// The `CapacityBond` on the governance chain: node discovery, and the
     /// domain `decdn` checks node signatures under.
     pub capacity_bond: Address,
-    /// EIP-155 id of the payment chain the pool is on, from the signer.
+    /// EIP-155 id of the payment chain the pool is on, read from its RPC
+    /// endpoint at startup.
     pub pool_chain_id: u64,
     /// JSON-RPC endpoint `decdn` reads the payment chain through.
     pub pool_rpc_url: String,
-    /// The `PaymentPool` the capabilities are signed against, from the
-    /// signer.
+    /// The `PaymentPool` the capabilities are signed against.
     pub payment_pool: Address,
 }
 

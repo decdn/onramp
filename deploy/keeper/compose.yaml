@@ -1,0 +1,46 @@
+# The pool keeper, `decdn pool top-up --watch`, on a host of its own. It
+# needs only the payment chain's RPC endpoint: no access to the onramp, and
+# no inbound port. From deploy/keeper/:
+#
+#   cp keeper.env.example .env   # edit; compose reads .env itself
+#   umask 077   # so the secrets below are created private (0600)
+#   mkdir -p secrets
+#   # secrets/keeper-keystore.json, secrets/keeper-password: the keeper's
+#   #   issuer key (`decdn key-gen`), which the pool owner names with
+#   #   `decdn pool set-issuer`. Its wallet holds the USDC it tops the pool
+#   #   up with, and gas.
+#   chmod 700 secrets && chmod 600 secrets/*
+#   sudo chown -R 1000 secrets   # the image runs as uid 1000
+#   docker compose up -d
+
+services:
+  keeper:
+    image: ghcr.io/decdn/decdn:${DECDN_TAG:-latest}
+    environment:
+      DECDN_KEYSTORE_PASSWORD_FILE: /run/secrets/keeper-password
+    # The image's entrypoint is `decdn`; `decdn pool top-up --help` lists
+    # the flags of the release you run.
+    command:
+      - pool
+      - top-up
+      - --watch
+      - --pool-id=${KEEPER_POOL_ID:?set KEEPER_POOL_ID in .env}
+      - --pool=${KEEPER_POOL:?set KEEPER_POOL in .env}
+      - --pool-rpc-url=${KEEPER_POOL_RPC_URL:?set KEEPER_POOL_RPC_URL in .env}
+      - --amount-micro-usdc=${KEEPER_AMOUNT_MICRO_USDC:?set KEEPER_AMOUNT_MICRO_USDC in .env}
+      - --low-water-micro-usdc=${KEEPER_LOW_WATER_MICRO_USDC:?set KEEPER_LOW_WATER_MICRO_USDC in .env}
+      - --interval-secs=${KEEPER_INTERVAL_SECS:-3600}
+      - --keystore=/run/secrets/keeper-keystore.json
+      - --data-dir=/tmp/decdn
+    tmpfs:
+      - /tmp
+    secrets:
+      - keeper-keystore.json
+      - keeper-password
+    restart: unless-stopped
+
+secrets:
+  keeper-keystore.json:
+    file: secrets/keeper-keystore.json
+  keeper-password:
+    file: secrets/keeper-password

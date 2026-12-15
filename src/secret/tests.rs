@@ -27,9 +27,9 @@ fn file_source_trims_one_trailing_newline() {
 
 #[test]
 fn missing_or_empty_is_an_error_naming_the_setting() {
-    let err = Secret::resolve("ONRAMP_SIGNER_TOKEN", None, None).unwrap_err();
+    let err = Secret::resolve("ONRAMP_ISSUER_PASSWORD", None, None).unwrap_err();
     assert!(
-        err.to_string().contains("ONRAMP_SIGNER_TOKEN_FILE"),
+        err.to_string().contains("ONRAMP_ISSUER_PASSWORD_FILE"),
         "{err}"
     );
     assert!(Secret::resolve("X", Some(String::new()), None).is_err());

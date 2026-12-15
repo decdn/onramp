@@ -9,7 +9,16 @@ fn args(overrides: &[&str]) -> Result<Args, clap::Error> {
     let ab = "ab".repeat(32);
     let mut flags: Vec<(&str, &str)> = vec![
         ("--public-url", "https://up.example.org/"),
-        ("--signer-token", "tok"),
+        (
+            "--pool-id",
+            "0x4444444444444444444444444444444444444444444444444444444444444444",
+        ),
+        (
+            "--payment-pool",
+            "0x0000000000000000000000000000000000000022",
+        ),
+        ("--issuer-keystore", "/run/secrets/issuer-keystore.json"),
+        ("--issuer-password", "tok"),
         ("--governance-rpc-url", "https://governance-rpc.example"),
         ("--governance-chain-id", "11155111"),
         ("--pool-rpc-url", "https://rpc.example"),
@@ -17,8 +26,6 @@ fn args(overrides: &[&str]) -> Result<Args, clap::Error> {
             "--capacity-bond",
             "0x0000000000000000000000000000000000000002",
         ),
-        ("--turnstile-secret", "s"),
-        ("--turnstile-sitekey", "0x4AAA-key_1"),
         ("--decdn-release", "v0.4.0"),
         ("--decdn-sums-sha256", &ab),
     ];
@@ -38,11 +45,23 @@ fn reads_required_and_defaults() {
     let cfg = OnrampConfig::from_args(args(&[]).unwrap()).unwrap();
     assert_eq!(cfg.bind, "127.0.0.1:8080".parse().unwrap());
     assert_eq!(cfg.public_url, "https://up.example.org");
-    assert_eq!(cfg.signer_url, "http://127.0.0.1:8090");
+    assert_eq!(cfg.pool_id, B256::repeat_byte(0x44));
+    assert_eq!(cfg.payment_pool, Address::with_last_byte(0x22));
+    assert_eq!(
+        cfg.issuer_keystore,
+        PathBuf::from("/run/secrets/issuer-keystore.json")
+    );
+    assert_eq!(cfg.issuer_password.expose(), "tok");
     assert_eq!(cfg.releases_base, "https://github.com/decdn");
     assert_eq!(cfg.spending_cap, MicroUsdc(5_000_000));
     assert_eq!(cfg.ttl_secs, 172_800);
-    assert_eq!(cfg.turnstile.siteverify_url, SITEVERIFY);
+    assert_eq!(
+        cfg.altcha,
+        AltchaConfig {
+            cost: DEFAULT_COST,
+            widget_url: DEFAULT_WIDGET_URL.into(),
+        }
+    );
     assert_eq!(cfg.decdn_release.tag, "v0.4.0");
     assert_eq!(cfg.decdn_release.version, "0.4.0");
     assert_eq!(cfg.governance_rpc_url, "https://governance-rpc.example");
@@ -68,13 +87,59 @@ fn public_url_is_required() {
 }
 
 #[test]
-fn the_signer_token_and_turnstile_settings_are_required() {
+fn the_pool_and_the_issuer_key_are_required() {
     for flag in [
-        "--signer-token",
-        "--turnstile-secret",
-        "--turnstile-sitekey",
+        "--pool-id",
+        "--payment-pool",
+        "--issuer-keystore",
+        "--issuer-password",
     ] {
         assert!(args(&[flag, UNSET]).is_err(), "{flag}");
+    }
+}
+
+#[test]
+fn the_issuer_password_can_come_from_a_file() {
+    let dir = std::env::temp_dir().join(format!("onramp-password-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("password");
+    std::fs::write(&file, "from-file\n").unwrap();
+    let parsed = args(&[
+        "--issuer-password",
+        UNSET,
+        "--issuer-password-file",
+        file.to_str().unwrap(),
+    ])
+    .unwrap();
+    let cfg = OnrampConfig::from_args(parsed).unwrap();
+    assert_eq!(cfg.issuer_password.expose(), "from-file");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_altcha_settings_are_checked() {
+    let cfg = OnrampConfig::from_args(
+        args(&[
+            "--altcha-cost",
+            "20000",
+            "--altcha-widget-url",
+            "/assets/altcha.js",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg.altcha.cost, 20_000);
+    assert_eq!(cfg.altcha.widget_url, "/assets/altcha.js");
+
+    let err = OnrampConfig::from_args(args(&["--altcha-cost", "0"]).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("ONRAMP_ALTCHA_COST"), "{err}");
+    for bad in ["javascript:alert(1)", "altcha.js", "ftp://x/altcha.js"] {
+        let err =
+            OnrampConfig::from_args(args(&["--altcha-widget-url", bad]).unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("ONRAMP_ALTCHA_WIDGET_URL"),
+            "{bad}: {err}"
+        );
     }
 }
 
@@ -128,49 +193,25 @@ fn urls_the_installers_cant_quote_are_refused() {
 }
 
 #[test]
-fn turnstile_expected_hostname_is_the_public_url_host() {
-    for (url, host) in [
-        ("https://up.example.org/", "up.example.org"),
-        ("https://up.example.org:8443/onramp", "up.example.org"),
-        ("https://UP.Example.ORG", "up.example.org"),
-    ] {
-        let cfg = OnrampConfig::from_args(args(&["--public-url", url]).unwrap()).unwrap();
-        assert_eq!(cfg.turnstile.expected_hostname, host, "{url}");
-    }
-}
-
-#[test]
-fn a_gate_template_without_the_action_or_cdata_is_refused() {
+fn a_gate_template_without_the_challenge_url_is_refused() {
     let dir = std::env::temp_dir().join(format!("onramp-template-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let without = dir.join("without.html");
-    let no_cdata = dir.join("no_cdata.html");
     let with = dir.join("with.html");
-    std::fs::write(&without, r#"<div data-sitekey="{{SITEKEY}}"></div>"#).unwrap();
-    std::fs::write(&no_cdata, r#"<div data-action="{{ACTION}}"></div>"#).unwrap();
+    std::fs::write(&without, "<altcha-widget></altcha-widget>").unwrap();
     std::fs::write(
         &with,
-        r#"<div data-action="{{ACTION}}" data-cdata="{{CDATA}}"></div>"#,
+        r#"<altcha-widget challenge="{{CHALLENGE_URL}}"></altcha-widget>"#,
     )
     .unwrap();
 
     let refused = args(&["--gate-template", without.to_str().unwrap()]).unwrap();
     let err = OnrampConfig::from_args(refused).unwrap_err();
-    assert!(err.to_string().contains("{{ACTION}}"), "{err}");
-
-    let refused = args(&["--gate-template", no_cdata.to_str().unwrap()]).unwrap();
-    let err = OnrampConfig::from_args(refused).unwrap_err();
-    assert!(err.to_string().contains("{{CDATA}}"), "{err}");
+    assert!(err.to_string().contains("{{CHALLENGE_URL}}"), "{err}");
 
     let accepted = args(&["--gate-template", with.to_str().unwrap()]).unwrap();
     assert!(OnrampConfig::from_args(accepted).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn sitekey_must_be_a_plain_token() {
-    let parsed = args(&["--turnstile-sitekey", "<script>"]).unwrap();
-    assert!(OnrampConfig::from_args(parsed).is_err());
 }
 
 #[test]
