@@ -22,9 +22,9 @@ async fn chain_id_parses_the_hex_quantity() {
 }
 
 #[tokio::test]
-async fn is_issuer_calls_the_pool_with_the_abi_encoded_query() {
+async fn issuer_active_calls_the_pool_with_the_abi_encoded_query() {
     let (fake, rpc) = rpc(RpcMode::Issuer).await;
-    assert!(rpc.is_issuer(POOL, POOL_ID, ISSUER).await.unwrap());
+    assert!(rpc.issuer_active(POOL, POOL_ID, ISSUER).await.unwrap());
     let params = fake.last_call().unwrap();
     assert_eq!(params[1], "latest");
     assert_eq!(
@@ -32,8 +32,8 @@ async fn is_issuer_calls_the_pool_with_the_abi_encoded_query() {
         POOL.to_string().to_lowercase()
     );
     let data = params[0]["data"].as_str().unwrap();
-    // `isIssuer(bytes32,address)` selector, then the two words.
-    let selector = &alloy_primitives::keccak256("isIssuer(bytes32,address)")[..4];
+    // `issuerValidUntil(bytes32,address)` selector, then the two words.
+    let selector = &alloy_primitives::keccak256("issuerValidUntil(bytes32,address)")[..4];
     assert!(
         data.starts_with(&format!("0x{}", hex::encode(selector))),
         "{data}"
@@ -43,16 +43,24 @@ async fn is_issuer_calls_the_pool_with_the_abi_encoded_query() {
 }
 
 #[tokio::test]
-async fn is_issuer_reads_false() {
+async fn a_key_never_named_is_not_active() {
     let (_, rpc) = rpc(RpcMode::NotIssuer).await;
-    assert!(!rpc.is_issuer(POOL, POOL_ID, ISSUER).await.unwrap());
+    assert!(!rpc.issuer_active(POOL, POOL_ID, ISSUER).await.unwrap());
+}
+
+/// A revoked key still verifies on chain until its dispute window ends, but
+/// it is not active.
+#[tokio::test]
+async fn a_revoked_key_in_its_dispute_window_is_not_active() {
+    let (_, rpc) = rpc(RpcMode::Revoked).await;
+    assert!(!rpc.issuer_active(POOL, POOL_ID, ISSUER).await.unwrap());
 }
 
 #[tokio::test]
 async fn an_rpc_error_or_an_empty_answer_is_an_error() {
     let (_, reverting) = rpc(RpcMode::Error).await;
     let err = reverting
-        .is_issuer(POOL, POOL_ID, ISSUER)
+        .issuer_active(POOL, POOL_ID, ISSUER)
         .await
         .unwrap_err()
         .to_string();
@@ -60,7 +68,7 @@ async fn an_rpc_error_or_an_empty_answer_is_an_error() {
 
     let (_, empty) = rpc(RpcMode::Empty).await;
     let err = empty
-        .is_issuer(POOL, POOL_ID, ISSUER)
+        .issuer_active(POOL, POOL_ID, ISSUER)
         .await
         .unwrap_err()
         .to_string();
@@ -68,12 +76,25 @@ async fn an_rpc_error_or_an_empty_answer_is_an_error() {
 }
 
 #[tokio::test]
-async fn an_unreachable_endpoint_is_named() {
+async fn an_unreachable_endpoint_is_named_by_host_alone() {
     let rpc = Rpc::new(
-        "http://127.0.0.1:1".into(),
+        "http://127.0.0.1:1/v2/SECRET-KEY?apikey=ALSO-SECRET".into(),
         crate::tls::install_crypto_provider_and_client(),
     );
+    assert_eq!(rpc.host(), "127.0.0.1:1");
     let err = rpc.chain_id().await.unwrap_err().to_string();
-    assert!(err.contains("http://127.0.0.1:1"), "{err}");
+    assert!(err.contains("127.0.0.1:1"), "{err}");
     assert!(err.contains("eth_chainId"), "{err}");
+    assert!(!err.contains("SECRET"), "{err}");
+    assert!(!format!("{rpc:?}").contains("SECRET"));
+}
+
+#[test]
+fn host_of_drops_the_path_and_query() {
+    assert_eq!(
+        host_of("https://arb-sepolia.example.com/v2/KEY?x=1"),
+        "arb-sepolia.example.com"
+    );
+    assert_eq!(host_of("http://10.0.0.1:8545/KEY"), "10.0.0.1:8545");
+    assert_eq!(host_of("not a url"), "<unparsable RPC URL>");
 }

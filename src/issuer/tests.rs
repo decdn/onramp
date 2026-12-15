@@ -95,6 +95,24 @@ fn the_token_carries_the_terms_and_a_signature_that_recovers_the_issuer() {
 }
 
 #[test]
+fn an_inactive_issuer_signs_nothing_until_it_is_active_again() {
+    let issuer = vector_issuer();
+    let terms = Terms {
+        spending_cap: MicroUsdc(7),
+        ttl_secs: 60,
+    };
+    assert!(issuer.set_active(false), "a new issuer starts active");
+    assert!(matches!(
+        issuer.issue(VECTOR_SIGNER, terms, 1_000),
+        Err(IssueError::Inactive)
+    ));
+    assert_eq!(issuer.issued(), 0);
+    assert!(!issuer.set_active(true));
+    issuer.issue(VECTOR_SIGNER, terms, 1_000).unwrap();
+    assert_eq!(issuer.issued(), 1);
+}
+
+#[test]
 fn debug_leaves_the_key_out() {
     let shown = format!("{:?}", vector_issuer());
     assert!(shown.to_lowercase().contains("0x19e7"), "{shown}");

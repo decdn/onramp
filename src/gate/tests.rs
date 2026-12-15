@@ -110,6 +110,22 @@ fn edited_parameters_break_the_signature() {
     ));
 }
 
+/// A replay is refused as passed before its solution is checked, so it
+/// costs the gate no key derivation.
+#[test]
+fn a_replay_is_refused_before_the_solution_is_checked() {
+    let gate = gate();
+    let challenge = gate.challenge(CLIENT, NOW).unwrap();
+    assert!(verify(&gate, CLIENT, &solve(&challenge), NOW));
+    let mut replay: Payload =
+        serde_json::from_slice(&STANDARD.decode(proof(&challenge, 0)).unwrap()).unwrap();
+    replay.solution.derived_key = "zz".into();
+    assert_eq!(
+        gate.refusal(CLIENT, &replay, NOW + 1).unwrap(),
+        Some("challenge already passed")
+    );
+}
+
 #[test]
 fn a_wrong_solution_is_refused() {
     let gate = gate();

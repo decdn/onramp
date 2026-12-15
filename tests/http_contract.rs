@@ -22,7 +22,7 @@ use onramp::issuer::{IssuedCapability, Terms};
 use onramp::net::ClientIpSource;
 use onramp::state::AppState;
 use onramp::test_support::{
-    FakeOptions, TEST_PAYMENT_POOL, TEST_POOL_CHAIN_ID, app_state_with_fakes,
+    FakeOptions, RpcMode, TEST_PAYMENT_POOL, TEST_POOL_CHAIN_ID, app_state_with_fakes,
     app_state_with_options, proof_for, solve, test_config,
 };
 use onramp::time::{Clock, FixedClock, SystemClock};
@@ -210,6 +210,33 @@ async fn fund_issues_a_token_the_poll_then_returns() {
     let (s, v) = send_json(&app, fund(&state)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["token"].as_str(), Some(token.as_str()));
+    assert_eq!(state.issuer.issued(), 1);
+}
+
+/// A key revoked while the onramp runs stops signing at the next recheck,
+/// and signs again once the pool owner names it again.
+#[tokio::test]
+async fn a_revoked_issuer_funds_nothing_until_it_is_named_again() {
+    let (state, rpc) = app_state_with_options(FakeOptions::default()).await;
+    let app = onramp::http::router(state.clone());
+
+    rpc.set_mode(RpcMode::Revoked);
+    state.recheck_issuer().await;
+    assert!(!state.issuer.is_active());
+    let (s, v) = send_json(&app, fund(&state)).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error_code(&v), ErrorCode::Internal);
+    assert_eq!(state.issuer.issued(), 0);
+
+    // A failed read keeps the last answer.
+    rpc.set_mode(RpcMode::Error);
+    state.recheck_issuer().await;
+    assert!(!state.issuer.is_active());
+
+    rpc.set_mode(RpcMode::Issuer);
+    state.recheck_issuer().await;
+    let (s, v) = send_json(&app, fund(&state)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(state.issuer.issued(), 1);
 }
 

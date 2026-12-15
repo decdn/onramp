@@ -14,7 +14,7 @@
 //! from decdn's own encoder.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer::SignerSync;
@@ -111,6 +111,7 @@ pub struct Issuer {
     pool: PoolRef,
     domain: Eip712Domain,
     issued: AtomicU64,
+    active: AtomicBool,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -118,12 +119,30 @@ impl std::fmt::Debug for Issuer {
         f.debug_struct("Issuer")
             .field("address", &self.key.address())
             .field("pool", &self.pool)
+            .field("active", &self.is_active())
             .finish_non_exhaustive()
     }
 }
 
+/// Why [`Issuer::issue`] signed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum IssueError {
+    /// The last chain read found the key is not an active issuer of the
+    /// pool, so a capability it signs would not outlive the revocation.
+    #[error("the issuer key is not an active issuer of the pool")]
+    Inactive,
+    /// The key failed to sign, which a local key does not do in practice.
+    #[error("signing failed: {0}")]
+    Sign(#[from] alloy_signer::Error),
+    /// The grant failed to encode, which this fixed shape does not do in
+    /// practice.
+    #[error("encoding the token failed: {0}")]
+    Encode(#[from] postcard::Error),
+}
+
 impl Issuer {
-    /// An issuer signing for `pool` with `key`.
+    /// An issuer signing for `pool` with `key`, taken as active: the caller
+    /// has checked the key on chain.
     #[must_use]
     pub fn new(key: PrivateKeySigner, pool: PoolRef) -> Self {
         Self {
@@ -131,7 +150,19 @@ impl Issuer {
             key,
             pool,
             issued: AtomicU64::new(0),
+            active: AtomicBool::new(true),
         }
+    }
+
+    /// Whether the last chain read found the key an active issuer.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Record the latest chain read; returns the previous answer.
+    pub fn set_active(&self, active: bool) -> bool {
+        self.active.swap(active, Ordering::SeqCst)
     }
 
     /// The issuer key's address: the one `decdn pool set-issuer` names.
@@ -157,13 +188,16 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// The key fails to sign, which a local key does not do in practice.
+    /// The key is not an active issuer, or see [`IssueError`].
     pub fn issue(
         &self,
         signer: Address,
         terms: Terms,
         now: u64,
-    ) -> Result<IssuedCapability, alloy_signer::Error> {
+    ) -> Result<IssuedCapability, IssueError> {
+        if !self.is_active() {
+            return Err(IssueError::Inactive);
+        }
         let expiry = now.saturating_add(terms.ttl_secs);
         let capability = sol_types::Capability {
             signer,
@@ -173,15 +207,16 @@ impl Issuer {
         };
         let hash = capability.eip712_signing_hash(&self.domain);
         let signature = self.key.sign_hash_sync(&hash)?;
+        let token = token(
+            self.pool.pool_id,
+            signer,
+            terms.spending_cap,
+            expiry,
+            &signature.as_bytes(),
+        )?;
         self.issued.fetch_add(1, Ordering::Relaxed);
         Ok(IssuedCapability {
-            token: token(
-                self.pool.pool_id,
-                signer,
-                terms.spending_cap,
-                expiry,
-                &signature.as_bytes(),
-            ),
+            token,
             spending_cap: terms.spending_cap,
             expiry,
         })
@@ -190,14 +225,18 @@ impl Issuer {
 
 /// The `dcap1:` token for a signed capability. `signature` is the 65-byte
 /// `r‖s‖v` EIP-712 signature.
-#[must_use]
+///
+/// # Errors
+///
+/// Postcard fails to encode the grant, which this fixed shape does not do in
+/// practice.
 pub fn token(
     pool_id: B256,
     signer: Address,
     spending_cap: MicroUsdc,
     expiry: u64,
     signature: &[u8],
-) -> String {
+) -> Result<String, postcard::Error> {
     let grant = Grant {
         pool_id,
         signer,
@@ -205,10 +244,8 @@ pub fn token(
         expiry,
         owner_signature: signature.to_vec(),
     };
-    // Postcard into a `Vec` has no fallible step for this fixed shape; an
-    // empty body would read as a malformed token, never as another one.
-    let bytes = postcard::to_allocvec(&grant).unwrap_or_default();
-    format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
+    let bytes = postcard::to_allocvec(&grant)?;
+    Ok(format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
 /// Decrypt the issuer key from an Ethereum keystore, as `decdn key-gen`

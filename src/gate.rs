@@ -267,14 +267,24 @@ impl AltchaGate {
                 "challenge expired"
             } else if params.data.client != client {
                 "challenge for another client"
+            // The cheap lookup before the costly key derivation, so a replay
+            // costs the onramp no PBKDF2 run.
+            } else if self.is_spent(&params.nonce, now) {
+                "challenge already passed"
             } else if !solves(params, solution) {
                 "wrong solution"
+            // Again under the lock: two requests may race past the lookup.
             } else if !self.spend(&params.nonce, params.expires_at, now) {
                 "challenge already passed"
             } else {
                 return Ok(None);
             };
         Ok(Some(reason))
+    }
+
+    /// Whether the challenge with `nonce` already passed and is unexpired.
+    fn is_spent(&self, nonce: &str, now: u64) -> bool {
+        self.lock().get(nonce).is_some_and(|&exp| now < exp)
     }
 
     /// Record the challenge with `nonce` as passed; `false` if it already

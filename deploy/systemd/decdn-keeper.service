@@ -12,6 +12,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# The default check interval; keeper.env overrides it, since EnvironmentFile=
+# wins over Environment=.
+Environment=KEEPER_INTERVAL_SECS=3600
 EnvironmentFile=/etc/decdn-keeper/keeper.env
 LoadCredential=keeper-keystore.json:/etc/decdn-keeper/keeper-keystore.json
 LoadCredential=keeper-password:/etc/decdn-keeper/keeper-password

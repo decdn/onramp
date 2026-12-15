@@ -70,8 +70,8 @@ fn the_binary_opens_the_keystore_and_names_an_unreachable_rpc() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(
-        stderr.contains(&rpc_url),
-        "the chain read is reached and its error names the endpoint: {stderr}"
+        stderr.contains(&format!("eth_chainId via 127.0.0.1:{port}")),
+        "the chain read is reached and its error names the endpoint's host: {stderr}"
     );
     for marker in ["panicked", "CryptoProvider", "rustls"] {
         assert!(!stderr.contains(marker), "{marker}: {stderr}");
