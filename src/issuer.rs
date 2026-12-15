@@ -9,20 +9,19 @@
 //! signature recovers to the pool's owner or to one of its active issuers.
 //!
 //! The token handed to `decdn get --capability` is `dcap1:` followed by the
-//! base64url (no padding) of the postcard encoding of decdn's
-//! `CapabilityGrant`; [`token`] writes it, and its test pins it to a vector
-//! from decdn's own encoder.
+//! base64url (no padding) of a fixed 133-byte layout (decdn ADR 003
+//! § Capability token); [`token`] writes it, and its test pins it to the ADR's
+//! test vectors.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{Eip712Domain, SolStruct, eip712_domain};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
 
 use crate::api::MicroUsdc;
 use crate::secret::Secret;
@@ -93,17 +92,6 @@ impl PoolRef {
     }
 }
 
-/// decdn's `CapabilityGrant`, field for field: the shape the `dcap1:` token
-/// postcard-encodes. The field order and types are the wire format.
-#[derive(Serialize, Deserialize)]
-struct Grant {
-    pool_id: B256,
-    signer: Address,
-    spending_cap: u64,
-    expiry: u64,
-    owner_signature: Vec<u8>,
-}
-
 /// Signs capabilities for one pool with an issuer key. `Debug` leaves the key
 /// out.
 pub struct Issuer {
@@ -134,10 +122,6 @@ pub enum IssueError {
     /// The key failed to sign, which a local key does not do in practice.
     #[error("signing failed: {0}")]
     Sign(#[from] alloy_signer::Error),
-    /// The grant failed to encode, which this fixed shape does not do in
-    /// practice.
-    #[error("encoding the token failed: {0}")]
-    Encode(#[from] postcard::Error),
 }
 
 impl Issuer {
@@ -212,8 +196,8 @@ impl Issuer {
             signer,
             terms.spending_cap,
             expiry,
-            &signature.as_bytes(),
-        )?;
+            &signature,
+        );
         self.issued.fetch_add(1, Ordering::Relaxed);
         Ok(IssuedCapability {
             token,
@@ -223,29 +207,27 @@ impl Issuer {
     }
 }
 
-/// The `dcap1:` token for a signed capability. `signature` is the 65-byte
-/// `r‖s‖v` EIP-712 signature.
-///
-/// # Errors
-///
-/// Postcard fails to encode the grant, which this fixed shape does not do in
-/// practice.
+/// The `dcap1:` token for a signed capability: the base64url of the pool id
+/// (32 bytes), the signer (20), the cap and the expiry (8 each, big-endian) and
+/// the signature `r‖s‖v` (65, `v` 27 or 28). decdn refuses a high `s`, which a
+/// local key never signs.
+#[must_use]
 pub fn token(
     pool_id: B256,
     signer: Address,
     spending_cap: MicroUsdc,
     expiry: u64,
-    signature: &[u8],
-) -> Result<String, postcard::Error> {
-    let grant = Grant {
-        pool_id,
-        signer,
-        spending_cap: spending_cap.0,
-        expiry,
-        owner_signature: signature.to_vec(),
-    };
-    let bytes = postcard::to_allocvec(&grant)?;
-    Ok(format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+    signature: &Signature,
+) -> String {
+    let payload = [
+        pool_id.as_slice(),
+        signer.as_slice(),
+        &spending_cap.0.to_be_bytes(),
+        &expiry.to_be_bytes(),
+        &signature.as_bytes(),
+    ]
+    .concat();
+    format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(payload))
 }
 
 /// Decrypt the issuer key from an Ethereum keystore, as `decdn key-gen`

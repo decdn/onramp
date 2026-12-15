@@ -371,9 +371,9 @@ cargo test
 
 The tests run the onramp against a fake payment-chain RPC over HTTP
 (`src/test_support.rs`), solve its ALTCHA challenges in-process, and run
-`decdn.sh` under `sh` against a stub `decdn`. A test vector made with
-decdn's own `dcap1:` encoder pins the token format
-([`src/issuer/tests.rs`](src/issuer/tests.rs)). The `decdn.ps1` tests run on
+`decdn.sh` under `sh` against a stub `decdn`. The test vectors of
+[decdn ADR 003](https://github.com/decdn/decdn/blob/main/adr/003-payments.md#capability-token-dcap1)
+pin the `dcap1:` token format ([`src/issuer/tests.rs`](src/issuer/tests.rs)). The `decdn.ps1` tests run on
 Windows in CI only, since the installer writes the user's `Path` in the
 registry.
 

@@ -34,8 +34,6 @@ hex = "0.4"
 # (PBKDF2-HMAC-SHA-256).
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-# The `dcap1:` token body: the postcard encoding of decdn's `CapabilityGrant`.
-postcard = { version = "1", default-features = false, features = ["alloc"] }
 # `rustls-no-provider`, not `rustls`: the latter compiles in aws-lc-rs.
 # reqwest then panics in `Client::build` until a process-wide rustls provider
 # is installed; `tls::install_crypto_provider` installs ring.
