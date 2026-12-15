@@ -13,6 +13,10 @@ pub mod routes {
     /// `GET ?client=0x..` → [`Challenge`](crate::gate::Challenge): the ALTCHA
     /// challenge the gate page's widget solves.
     pub const ALTCHA: &str = "/v1/altcha";
+    /// `GET`: the vendored ALTCHA widget script the built-in gate page loads.
+    /// The path names the widget's release, so a browser may cache it for
+    /// good.
+    pub const WIDGET: &str = "/assets/altcha-3.9.0.min.js";
     /// `POST`: [`FundRequest`](super::FundRequest) →
     /// [`CapabilityResponse`](super::CapabilityResponse); the gate page calls
     /// it once its check passes.

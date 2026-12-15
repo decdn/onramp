@@ -205,3 +205,15 @@ fn escapes_html_metacharacters() {
         "&lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jerry&#39;&lt;/a&gt;"
     );
 }
+
+/// The vendored widget is npm's `altcha@3.9.0/dist/main/altcha.min.js`, byte
+/// for byte. Replacing it means a new release: update the file, its name in
+/// `routes::WIDGET`, and this digest together.
+#[test]
+fn the_vendored_widget_is_the_pinned_release() {
+    use sha2::Digest;
+    assert_eq!(
+        hex::encode(Sha256::digest(WIDGET_JS.as_bytes())),
+        "7aafa044426e37fb7d57d59336e0d80d490b31eaa3c18263cf5a85cafedecd95"
+    );
+}

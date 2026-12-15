@@ -122,6 +122,41 @@ async fn every_response_forbids_framing() {
 }
 
 #[tokio::test]
+async fn the_onramp_serves_the_widget_the_gate_page_loads() {
+    let (_, app) = app().await;
+    let page =
+        String::from_utf8(send(&app, get(&format!("/fund?client={CLIENT}"))).await.1).unwrap();
+    assert!(
+        page.contains(&format!("src=\"{}\"", onramp::api::routes::WIDGET)),
+        "{page}"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(get(onramp::api::routes::WIDGET))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let headers = resp.headers();
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert!(
+        headers
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body, onramp::gate::WIDGET_JS.as_bytes());
+}
+
+#[tokio::test]
 async fn the_challenge_names_the_client_and_is_never_cached() {
     let (_, app) = app().await;
     let resp = app

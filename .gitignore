@@ -2,3 +2,7 @@
 /deploy/secrets/
 /deploy/*.env
 !/deploy/*.env.example
+/deploy/keeper/secrets/
+/deploy/keeper/.env
+/deploy/keeper/*.env
+!/deploy/keeper/*.env.example

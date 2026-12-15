@@ -32,9 +32,15 @@ use zeroize::Zeroizing;
 /// `{{BRAND_NAME}}` are substituted.
 pub const DEFAULT_TEMPLATE: &str = include_str!("../assets/altcha.html");
 
-/// The ALTCHA widget script the built-in page loads, pinned to one release.
-pub const DEFAULT_WIDGET_URL: &str =
-    "https://cdn.jsdelivr.net/npm/altcha@3.9.0/dist/main/altcha.min.js";
+/// The ALTCHA widget script the built-in page loads: the copy the onramp
+/// serves itself, at [`routes::WIDGET`](crate::api::routes::WIDGET).
+pub const DEFAULT_WIDGET_URL: &str = crate::api::routes::WIDGET;
+
+/// The vendored ALTCHA widget, release 3.9.0 (MIT,
+/// `assets/altcha-LICENSE.txt`), byte for byte as npm publishes
+/// `altcha@3.9.0/dist/main/altcha.min.js`. It runs its workers from inline
+/// blobs and loads nothing else.
+pub const WIDGET_JS: &str = include_str!("../assets/altcha-3.9.0.min.js");
 
 /// The proof-of-work algorithm: the widget derives
 /// `PBKDF2-HMAC-SHA-256(nonce ‖ counter, salt, cost)` for counter 0, 1, …

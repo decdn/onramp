@@ -1,21 +1,19 @@
-# The onramp and its pool keeper on one host. From deploy/:
+# The onramp. From deploy/:
 #
 #   cp onramp.env.example onramp.env   # edit
-#   cp keeper.env.example .env         # edit; compose reads .env itself
 #   umask 077   # so the secrets below are created private (0600)
 #   mkdir -p secrets
 #   # secrets/issuer-keystore.json, secrets/issuer-password: the onramp's
 #   #   issuer key (`decdn key-gen`), which the pool owner names with
 #   #   `decdn pool set-issuer`. It holds no funds.
-#   # secrets/keeper-keystore.json, secrets/keeper-password: the keeper's
-#   #   wallet, which holds the USDC it tops the pool up with, and gas.
 #   chmod 700 secrets && chmod 600 secrets/*
-#   sudo chown -R 1000 secrets   # both images run as uid 1000
+#   sudo chown -R 1000 secrets   # the image runs as uid 1000
 #   docker compose up -d --build
 #
 # Only the onramp is published, and only on localhost: put a TLS reverse
 # proxy in front of it and set ONRAMP_PUBLIC_URL to the address users reach.
-# The pool owner's key is not on this host.
+# The pool keeper is a deployment of its own (keeper/), best on another
+# host, and the pool owner's key is on neither.
 
 services:
   onramp:
@@ -35,39 +33,8 @@ services:
     # or its key is not an issuer of the pool.
     restart: unless-stopped
 
-  # Tops the pool up from its own wallet whenever the pool's balance runs
-  # low. It and the onramp share nothing but the pool.
-  keeper:
-    image: ghcr.io/decdn/decdn:${DECDN_TAG:-latest}
-    environment:
-      DECDN_KEYSTORE_PASSWORD_FILE: /run/secrets/keeper-password
-    # The image's entrypoint is `decdn`; `decdn pool top-up --help` lists
-    # the flags of the release you run. The values come from .env.
-    command:
-      - pool
-      - top-up
-      - --watch
-      - --pool-id=${KEEPER_POOL_ID:?set KEEPER_POOL_ID in .env}
-      - --pool=${KEEPER_POOL:?set KEEPER_POOL in .env}
-      - --pool-rpc-url=${KEEPER_POOL_RPC_URL:?set KEEPER_POOL_RPC_URL in .env}
-      - --amount-micro-usdc=${KEEPER_AMOUNT_MICRO_USDC:?set KEEPER_AMOUNT_MICRO_USDC in .env}
-      - --low-water-micro-usdc=${KEEPER_LOW_WATER_MICRO_USDC:?set KEEPER_LOW_WATER_MICRO_USDC in .env}
-      - --interval-secs=${KEEPER_INTERVAL_SECS:-3600}
-      - --keystore=/run/secrets/keeper-keystore.json
-      - --data-dir=/tmp/decdn
-    tmpfs:
-      - /tmp
-    secrets:
-      - keeper-keystore.json
-      - keeper-password
-    restart: unless-stopped
-
 secrets:
   issuer-keystore.json:
     file: secrets/issuer-keystore.json
   issuer-password:
     file: secrets/issuer-password
-  keeper-keystore.json:
-    file: secrets/keeper-keystore.json
-  keeper-password:
-    file: secrets/keeper-password

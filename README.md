@@ -39,8 +39,10 @@ key that holds no funds, and signs every capability with the terms in its
 configuration. The gate decides who gets one.
 
 A separate **keeper**, `decdn pool top-up --watch`, refills the pool from its
-own wallet whenever the pool's balance runs low. The onramp and the keeper
-share nothing but the pool, and the pool owner's key lives on neither.
+own wallet whenever the pool's balance runs low. It is its own process with
+its own issuer key, best run on another machine: it needs only the payment
+chain's RPC endpoint. The onramp and the keeper share nothing but the pool,
+and the pool owner's key lives on neither.
 
 ## Run it
 
@@ -56,24 +58,34 @@ share nothing but the pool, and the pool owner's key lives on neither.
 
    The onramp checks at startup that its key is an issuer of the pool, and
    exits with this command in its error if it is not.
-3. Make the keeper's wallet the same way, name it an issuer too, and fund it
-   with USDC for top-ups and ETH for gas. The keeper refuses a pool its key
-   neither owns nor issues for, which catches a mistyped pool id.
-4. Configure and start both. With Docker, from `deploy/`:
+3. Make the keeper's key the same way, on the keeper's machine, and name it
+   an issuer too. It is a second issuer, separate from the onramp's. Fund its
+   wallet with USDC for top-ups and ETH for gas. The keeper refuses a pool its
+   key neither owns nor issues for, which catches a mistyped pool id.
+4. Configure and start the onramp. With Docker, from `deploy/`:
 
    ```bash
    cp onramp.env.example onramp.env   # edit
-   cp keeper.env.example .env         # edit
-   # put the keystores and passwords in secrets/ (see compose.yaml)
+   # put the issuer keystore and password in secrets/ (see compose.yaml)
    docker compose up -d --build
    ```
 
-   `compose.yaml` builds the onramp from this repository and runs the keeper
-   from the `decdn` release image (`ghcr.io/decdn/decdn`). Or build the
+   `compose.yaml` builds the onramp from this repository. Or build the
    binary (`cargo build --release`) and run it under systemd with
-   [`deploy/systemd/onramp.service`](deploy/systemd/onramp.service), with the
-   keeper as a service of its own.
-5. Put TLS in front of the onramp (it listens on `127.0.0.1:8080` by
+   [`deploy/systemd/onramp.service`](deploy/systemd/onramp.service).
+5. Start the keeper on its machine. With Docker, from `deploy/keeper/`:
+
+   ```bash
+   cp keeper.env.example .env   # edit
+   # put the keeper keystore and password in secrets/ (see compose.yaml)
+   docker compose up -d
+   ```
+
+   [`deploy/keeper/compose.yaml`](deploy/keeper/compose.yaml) runs it from
+   the `decdn` release image (`ghcr.io/decdn/decdn`). Or install `decdn`
+   from a release and run
+   [`deploy/systemd/decdn-keeper.service`](deploy/systemd/decdn-keeper.service).
+6. Put TLS in front of the onramp (it listens on `127.0.0.1:8080` by
    default), then give users one line per download:
 
    ```bash
@@ -110,7 +122,7 @@ Every setting is a flag and an `ONRAMP_*` environment variable
 | `ONRAMP_POOL_RPC_URL` | required | Public RPC endpoint of the pool's payment chain. Users' `decdn` pays through it; the onramp reads the chain id and checks its issuer key through it at startup |
 | `ONRAMP_DECDN_RELEASE`, `ONRAMP_DECDN_SUMS_SHA256` | required | `decdn` release the installers install (`v0.4.0` or later; the onramp refuses an older one), and the SHA-256 of its `SHA256SUMS` |
 | `ONRAMP_ALTCHA_COST` | `5000` | PBKDF2 iterations per attempt of the proof of work; above zero ([below](#the-gate)) |
-| `ONRAMP_ALTCHA_WIDGET_URL` | `https://cdn.jsdelivr.net/npm/altcha@3.9.0/dist/main/altcha.min.js` | The ALTCHA widget script the gate page loads: an `http(s)` URL, or a path on your own host |
+| `ONRAMP_ALTCHA_WIDGET_URL` | `/assets/altcha-3.9.0.min.js` | The ALTCHA widget script the gate page loads: the onramp's own copy, another path on your host, or an `http(s)` URL |
 | `ONRAMP_BIND` | `127.0.0.1:8080` | Listen address |
 | `ONRAMP_BRAND_NAME` | `deCDN` | Name on the gate page |
 | `ONRAMP_GATE_TEMPLATE` | built-in | Your own gate page ([below](#your-own-gate-page)) |
@@ -122,7 +134,7 @@ Every setting is a flag and an `ONRAMP_*` environment variable
 Every value baked into the installers is checked at startup to hold no
 character a quoted shell or PowerShell string could misread.
 
-The keeper's settings live in [`deploy/keeper.env.example`](deploy/keeper.env.example):
+The keeper's settings live in [`deploy/keeper/keeper.env.example`](deploy/keeper/keeper.env.example):
 the pool, the low-water balance below which it tops up, the amount of each
 top-up, and how often it checks. `decdn pool top-up --help` lists them all.
 
@@ -182,6 +194,7 @@ stable in a fork that serves live downloads.
 |---|---|
 | `GET /decdn.sh`, `GET /decdn.ps1` | The installers |
 | `GET /fund?client=0x…` | The gate page for that key |
+| `GET /assets/altcha-3.9.0.min.js` | The ALTCHA widget script, cached as immutable |
 | `GET /v1/altcha?client=0x…` | An ALTCHA challenge bound to that key; `400 bad_request`, `429 rate_limited` |
 | `POST /v1/fund` `{"client": "0x…", "proof": "…"}` | `200 {"token": "dcap1:…", "expiry": …}` once the gate passes; `403 gate_failed`, `429 rate_limited`, `500 internal` |
 | `GET /v1/capability?client=0x…` | `200 {"token", "expiry"}`, or `204` while none is held |
@@ -216,9 +229,12 @@ capability in CPU time, so raise `ONRAMP_ALTCHA_COST` to make each one
 dearer. The rate limits and the pool's funding bound the rest
 ([Security](#security)).
 
-The gate page loads the widget script from `ONRAMP_ALTCHA_WIDGET_URL`. To
-take the CDN out of the path, serve a copy of `altcha.min.js` from your own
-host and point the setting at it.
+The onramp serves the widget itself: `assets/altcha-3.9.0.min.js` is
+ALTCHA's MIT-licensed release 3.9.0 (`assets/altcha-LICENSE.txt`), byte for
+byte as npm publishes it, and a test pins its SHA-256. The gate page loads
+nothing from another host. To move to a new ALTCHA release, replace the file
+and update its name in `routes::WIDGET` and the digest in
+`src/gate/tests.rs` together.
 
 ### Fork it and change the gate
 

@@ -1,5 +1,5 @@
-# The onramp as a systemd service. Run the pool keeper
-# (`decdn pool top-up --watch`) as a service of its own.
+# The onramp as a systemd service. The pool keeper runs as its own service,
+# best on another host: decdn-keeper.service.
 #
 #   install -m 0755 target/release/onramp /usr/local/bin/
 #   install -d -m 0700 /etc/onramp

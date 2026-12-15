@@ -1,0 +1,39 @@
+# The pool keeper, `decdn pool top-up --watch`, as a systemd service on a
+# host of its own. It needs only the payment chain's RPC endpoint.
+#
+#   install -m 0755 decdn /usr/local/bin/   # from a decdn release
+#   install -d -m 0700 /etc/decdn-keeper
+#   install -m 0600 keeper-keystore.json keeper-password /etc/decdn-keeper/
+#   install -m 0644 keeper.env /etc/decdn-keeper/keeper.env
+#   systemctl enable --now decdn-keeper
+[Unit]
+Description=decdn-keeper: tops a deCDN payment pool up when it runs low
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/decdn-keeper/keeper.env
+LoadCredential=keeper-keystore.json:/etc/decdn-keeper/keeper-keystore.json
+LoadCredential=keeper-password:/etc/decdn-keeper/keeper-password
+Environment=DECDN_KEYSTORE_PASSWORD_FILE=%d/keeper-password
+ExecStart=/usr/local/bin/decdn pool top-up --watch \
+    --pool-id=${KEEPER_POOL_ID} \
+    --pool=${KEEPER_POOL} \
+    --pool-rpc-url=${KEEPER_POOL_RPC_URL} \
+    --amount-micro-usdc=${KEEPER_AMOUNT_MICRO_USDC} \
+    --low-water-micro-usdc=${KEEPER_LOW_WATER_MICRO_USDC} \
+    --interval-secs=${KEEPER_INTERVAL_SECS} \
+    --keystore=%d/keeper-keystore.json \
+    --data-dir=%S/decdn-keeper
+StateDirectory=decdn-keeper
+StateDirectoryMode=0700
+DynamicUser=yes
+Restart=on-failure
+RestartSec=30s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
