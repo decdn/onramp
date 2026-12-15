@@ -1,7 +1,6 @@
 //! The onramp's public HTTP API: what the installer scripts and the gate page
 //! in the browser call. No route needs a token. Errors are
-//! `{"error": "<code>"}` ([`ErrorBody`]), the same shape the signer answers
-//! with.
+//! `{"error": "<code>"}` ([`ErrorBody`]).
 
 use alloy_primitives::Address;
 use axum::response::IntoResponse;
@@ -11,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub mod routes {
     /// `GET ?client=0x..`: the gate page a person opens in the browser (HTML).
     pub const FUND_PAGE: &str = "/fund";
+    /// `GET ?client=0x..` → [`Challenge`](crate::gate::Challenge): the ALTCHA
+    /// challenge the gate page's widget solves.
+    pub const ALTCHA: &str = "/v1/altcha";
     /// `POST`: [`FundRequest`](super::FundRequest) →
     /// [`CapabilityResponse`](super::CapabilityResponse); the gate page calls
     /// it once its check passes.
@@ -56,12 +58,12 @@ pub struct ClientQuery {
 }
 
 /// `POST /v1/fund`: ask for a capability for `client`, with the gate's proof
-/// that the request may have one (for Turnstile, the widget's token).
+/// that the request may have one (for ALTCHA, the widget's payload).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundRequest {
     /// The download key's address, as in the gate page's `?client=`.
     pub client: Address,
-    /// The gate's proof; for Turnstile, the widget's response token.
+    /// The gate's proof; for ALTCHA, the widget's base64 payload.
     pub proof: String,
 }
 
@@ -81,26 +83,21 @@ pub struct Health {
     pub ok: bool,
 }
 
-/// Every error code the onramp answers with, and the signer codes it reads,
-/// with its HTTP status ([`ErrorCode::http_status`]).
+/// Every error code the onramp answers with, with its HTTP status
+/// ([`ErrorCode::http_status`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// 400: malformed body, query, or address.
     BadRequest,
-    /// 400: a requested cap or TTL of 0 (signer).
-    Zero,
-    /// 401: missing or wrong bearer token (signer).
-    Unauthorized,
     /// 403: the gate refused the request.
     GateFailed,
     /// 429: too many requests from this client.
     RateLimited,
     /// 500: a server-side failure.
     Internal,
-    /// 502: the signer behind the onramp is unreachable or failing.
-    Upstream,
-    /// A code this version does not know.
+    /// A code this version does not know, for a client reading a newer
+    /// onramp.
     #[serde(other)]
     Unknown,
 }
@@ -110,12 +107,10 @@ impl ErrorCode {
     #[must_use]
     pub const fn http_status(self) -> u16 {
         match self {
-            Self::BadRequest | Self::Zero => 400,
-            Self::Unauthorized => 401,
+            Self::BadRequest => 400,
             Self::GateFailed => 403,
             Self::RateLimited => 429,
             Self::Internal | Self::Unknown => 500,
-            Self::Upstream => 502,
         }
     }
 
@@ -124,12 +119,9 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BadRequest => "bad_request",
-            Self::Zero => "zero",
-            Self::Unauthorized => "unauthorized",
             Self::GateFailed => "gate_failed",
             Self::RateLimited => "rate_limited",
             Self::Internal => "internal",
-            Self::Upstream => "upstream",
             Self::Unknown => "unknown",
         }
     }

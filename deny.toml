@@ -5,6 +5,14 @@ ignore = [
     # Build-time proc-macro only, no runtime code. Transitive via
     # alloy-primitives. No fixed release exists.
     "RUSTSEC-2024-0436",
+    # crypto-bigint v0.5.5: timing variability in operations meant to be
+    # constant-time. The fix ships only in the 0.7 line. Transitive via
+    # elliptic-curve / k256 0.13 -> alloy-signer; the latest alloy still
+    # requires k256 ^0.13, so no patched version is reachable. The issuer key
+    # signs on this path, so an attacker who can observe a timing side channel
+    # on the onramp host is the exposure. Drop this ignore once alloy moves to
+    # k256 0.14 (crypto-bigint 0.7).
+    "RUSTSEC-2026-0387",
 ]
 
 [licenses]
@@ -18,6 +26,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "Unlicense",
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
 ]
 

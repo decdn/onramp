@@ -1,5 +1,6 @@
 //! HTTP surface: `/healthz`, `/decdn.sh` + `/decdn.ps1`, `/fund` (gate
-//! page), `/v1/fund` (issue), `/v1/capability` (poll for the issued token).
+//! page), `/v1/altcha` (the gate's challenge), `/v1/fund` (issue),
+//! `/v1/capability` (poll for the issued token).
 
 pub mod capability;
 pub mod fund;
@@ -22,6 +23,7 @@ pub fn router(state: AppState) -> Router {
         .route(routes::INSTALL_SH, get(install_sh))
         .route(routes::INSTALL_PS1, get(install_ps1))
         .route(routes::FUND_PAGE, get(fund::page))
+        .route(routes::ALTCHA, get(fund::challenge))
         .route(routes::FUND, post(fund::submit))
         .route(routes::CAPABILITY, get(capability::get))
         .layer(axum::middleware::map_response(deny_framing))

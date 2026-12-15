@@ -1,5 +1,6 @@
 //! `assets/decdn.ps1` as the onramp serves it, run in Windows PowerShell
-//! against that onramp over HTTP (fake signer and siteverify), a release served
+//! against that onramp over HTTP (a fake payment-chain RPC, its real ALTCHA
+//! gate and issuer), a release served
 //! over HTTP and a stub `decdn.exe` compiled for the test: `get` passes the
 //! gate and runs `decdn` with the capability, a failed download resumes
 //! without the gate, and a rate limit is waited out.
@@ -28,7 +29,9 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use onramp::api::ErrorCode;
-use onramp::test_support::{FakeOptions, Fakes, app_state_with_options, test_config};
+use onramp::grants::GrantCache;
+use onramp::issuer::Issuer;
+use onramp::test_support::{FakeOptions, app_state_with_options, pass_gate, test_config};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HASH: &str = "9194000d7b356650e6924a7746ec4afb0b705838b65913c0e46cba6b15af69e5";
@@ -131,7 +134,11 @@ struct Fixture {
     stub: PathBuf,
     script: PathBuf,
     onramp: String,
-    fakes: Fakes,
+    issuer: Arc<Issuer>,
+    /// The onramp's hand-offs, to read the token it signed for a key.
+    grants: Arc<GrantCache>,
+    /// The pool RPC URL the installers carry: the fake's.
+    pool_rpc: String,
     /// `GET /v1/capability` requests still to answer with 429.
     busy: Arc<AtomicUsize>,
 }
@@ -163,11 +170,14 @@ impl Fixture {
         config.public_url.clone_from(&onramp);
         config.releases_base = releases_url;
         config.decdn_release.sums_sha256 = sums;
-        let (state, fakes) = app_state_with_options(FakeOptions {
+        let (state, _) = app_state_with_options(FakeOptions {
             config,
             ..FakeOptions::default()
         })
         .await;
+        let issuer = Arc::clone(&state.issuer);
+        let grants = Arc::clone(&state.grants);
+        let pool_rpc = state.profile.pool_rpc_url.clone();
         let busy = Arc::new(AtomicUsize::new(0));
         let left = Arc::clone(&busy);
         let app = onramp::http::router(state).layer(axum::middleware::from_fn(
@@ -207,7 +217,9 @@ impl Fixture {
             stub,
             script,
             onramp,
-            fakes,
+            issuer,
+            grants,
+            pool_rpc,
             busy,
         }
     }
@@ -244,14 +256,8 @@ impl Fixture {
             let mut stdout = String::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 if let Some((_, client)) = line.split_once("/fund?client=") {
-                    // The fake siteverify passes a token naming the key.
-                    let client = client.trim();
-                    let resp = reqwest::Client::new()
-                        .post(format!("{onramp}/v1/fund"))
-                        .json(&serde_json::json!({ "client": client, "proof": client }))
-                        .send()
-                        .await
-                        .unwrap();
+                    // Solve the key's challenge, as the page's widget does.
+                    let resp = pass_gate(&onramp, client.trim()).await;
                     assert!(resp.status().is_success(), "{}", resp.status());
                 }
                 stdout.push_str(&line);
@@ -277,6 +283,15 @@ impl Fixture {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// The token the onramp signed for the `n`th key the stub made, whose
+    /// address is `n` (`0x{n:040x}`).
+    fn token(&self, n: u64) -> String {
+        self.grants
+            .get(format!("0x{n:040x}").parse().unwrap(), 0)
+            .unwrap()
+            .token
     }
 }
 
@@ -319,7 +334,8 @@ async fn get_passes_the_gate_and_resumes_a_failed_download_without_it() {
     for call in &calls {
         assert!(
             call.starts_with(&format!(
-                "get decdn:{HASH}/?ns=1 --jobs 8 --capability dcap1:FAKE1 "
+                "get decdn:{HASH}/?ns=1 --jobs 8 --capability {} ",
+                fx.token(1)
             )),
             "{call}"
         );
@@ -329,11 +345,11 @@ async fn get_passes_the_gate_and_resumes_a_failed_download_without_it() {
         );
         assert!(call.contains(" --governance-chain-id 11155111 "), "{call}");
         assert!(
-            call.ends_with(" --pool-rpc-url https://rpc.example"),
+            call.ends_with(&format!(" --pool-rpc-url {}", fx.pool_rpc)),
             "{call}"
         );
     }
-    assert_eq!(fx.fakes.signer.issued_count(), 1);
+    assert_eq!(fx.issuer.issued(), 1);
     assert_eq!(
         fs::read_to_string(fx.stub.join("keys")).unwrap().trim(),
         "1"
@@ -354,7 +370,7 @@ async fn a_rate_limited_capability_check_is_retried() {
     assert!(ok, "{both}");
     assert_eq!(fx.busy.load(Ordering::SeqCst), 0, "{both}");
     assert_eq!(both.matches("is busy; retrying").count(), 1, "{both}");
-    assert_eq!(fx.fakes.signer.issued_count(), 1);
+    assert_eq!(fx.issuer.issued(), 1);
     assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
 }
 
@@ -380,7 +396,8 @@ async fn a_blob_uri_needs_an_output_file() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(
         calls[0].starts_with(&format!(
-            "get decdn:{HASH}?ns=1 -o file.iso --capability dcap1:FAKE1 "
+            "get decdn:{HASH}?ns=1 -o file.iso --capability {} ",
+            fx.token(1)
         )),
         "{}",
         calls[0]

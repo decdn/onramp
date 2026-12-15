@@ -1,6 +1,6 @@
 [package]
 name = "onramp"
-description = "Reference onramp for deCDN sponsored downloads: a gate page, the installers, and the hand-off to a `decdn sponsor` signer"
+description = "Reference onramp for deCDN sponsored downloads: an ALTCHA gate page, the installers, and capabilities signed in-process with a pool issuer key"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
@@ -17,22 +17,38 @@ workspace = true
 
 [dependencies]
 alloy-primitives = { version = "1", features = ["serde"] }
+# The issuer key: an Ethereum keystore (`decdn key-gen`), and EIP-712
+# capability signing.
+alloy-signer = "2"
+alloy-signer-local = { version = "2", features = ["keystore"] }
+alloy-sol-types = { version = "1", features = ["eip712-serde"] }
 anyhow = "1"
 axum = "0.8"
+# The `dcap1:` token body is base64url, and the ALTCHA payload base64.
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+# Random ALTCHA nonces and salts, and the per-process challenge key.
+getrandom = "0.3"
+hex = "0.4"
+# The ALTCHA challenge signature (HMAC-SHA-256) and proof of work
+# (PBKDF2-HMAC-SHA-256).
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+# The `dcap1:` token body: the postcard encoding of decdn's `CapabilityGrant`.
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 # `rustls-no-provider`, not `rustls`: the latter compiles in aws-lc-rs.
 # reqwest then panics in `Client::build` until a process-wide rustls provider
 # is installed; `tls::install_crypto_provider` installs ring.
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
     "json",
-    # Turnstile siteverify takes a form body.
-    "form",
 ] }
 # TLS for reqwest: ring. `default-features = false`, because rustls's default
 # is aws-lc-rs.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -41,13 +57,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
 
 [features]
-# `test_support`: a fake signer, a fake Turnstile siteverify, and a ready
-# `AppState` over both, for this crate's integration tests.
+# `test_support`: a fake payment-chain RPC, an ALTCHA solver, and a ready
+# `AppState`, for this crate's integration tests.
 test-support = []
 
 [dev-dependencies]
 onramp = { path = ".", features = ["test-support"] }
-serde_json = "1"
+# The RNG `PrivateKeySigner::encrypt_keystore` takes, to write test keystores.
+rand = "0.8"
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 

@@ -8,11 +8,11 @@ use std::sync::Mutex;
 
 use alloy_primitives::Address;
 
-use crate::signer::IssuedCapability;
+use crate::issuer::IssuedCapability;
 
 /// How long a capability stays here after it is issued. The installer polls
-/// for at most 10 minutes; past this, `POST /v1/fund` asks the signer again,
-/// which signs a fresh capability with the configured terms.
+/// for at most 10 minutes; past this, `POST /v1/fund` signs a fresh
+/// capability with the configured terms.
 pub const HANDOFF_SECS: u64 = 30 * 60;
 
 /// Most capabilities held at once; at the bound, the oldest is dropped.
@@ -25,7 +25,7 @@ struct Entry {
     evict_at: u64,
 }
 
-/// Capabilities issued by `POST /v1/fund`, keyed by client signer, until
+/// Capabilities issued by `POST /v1/fund`, keyed by download key, until
 /// the installer polls them or they expire.
 pub struct GrantCache {
     entries: Mutex<HashMap<Address, Entry>>,

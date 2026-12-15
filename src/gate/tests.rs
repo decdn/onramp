@@ -1,188 +1,182 @@
-use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use alloy_primitives::Address;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 use super::*;
+use crate::test_support::{proof, solve};
 
 const CLIENT: Address = Address::repeat_byte(0xaa);
+const NOW: u64 = 1_000_000;
 
-fn gate(server: &MockServer) -> TurnstileGate {
-    TurnstileGate::new(
-        "secret".into(),
-        "KEY".into(),
-        "up.example.org".into(),
-        "Acme <Models>".into(),
-        None,
-        crate::tls::install_crypto_provider_and_client(),
-    )
-    .with_endpoint(format!("{}/siteverify", server.uri()))
+fn gate() -> AltchaGate {
+    AltchaGate::new(1, "Acme <Models>".into(), DEFAULT_WIDGET_URL.into(), None).unwrap()
 }
 
-#[tokio::test]
-async fn success_json_passes_and_sends_the_remote_ip() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .and(body_string_contains("remoteip=203.0.113.7"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true, "hostname": "up.example.org", "action": TURNSTILE_ACTION,
-            "cdata": CLIENT.to_string()
-        })))
-        .mount(&server)
-        .await;
-    let ip = Some("203.0.113.7".parse().unwrap());
-    assert!(gate(&server).verify(CLIENT, "token", ip).await.unwrap());
+fn verify(gate: &AltchaGate, client: Address, proof: &str, now: u64) -> bool {
+    gate.verify(client, proof, None, now).unwrap()
 }
 
-#[tokio::test]
-async fn a_wrong_hostname_is_refused() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true, "hostname": "evil.example.com", "action": TURNSTILE_ACTION,
-            "cdata": CLIENT.to_string()
-        })))
-        .mount(&server)
-        .await;
-    assert!(!gate(&server).verify(CLIENT, "token", None).await.unwrap());
-}
-
-#[tokio::test]
-async fn a_wrong_action_is_refused() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true, "hostname": "up.example.org", "action": "login",
-            "cdata": CLIENT.to_string()
-        })))
-        .mount(&server)
-        .await;
-    assert!(!gate(&server).verify(CLIENT, "token", None).await.unwrap());
-}
-
-#[tokio::test]
-async fn a_token_whose_cdata_names_another_client_is_refused() {
-    let other = Address::repeat_byte(0xbb);
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true, "hostname": "up.example.org", "action": TURNSTILE_ACTION,
-            "cdata": other.to_string()
-        })))
-        .mount(&server)
-        .await;
-    assert!(!gate(&server).verify(CLIENT, "token", None).await.unwrap());
-    // The same answer funds the client the token was minted for.
-    assert!(gate(&server).verify(other, "token", None).await.unwrap());
-}
-
-#[tokio::test]
-async fn missing_empty_or_malformed_cdata_is_refused() {
-    for cdata in [None, Some(""), Some("not-an-address")] {
-        let mut body = serde_json::json!({
-            "success": true, "hostname": "up.example.org", "action": TURNSTILE_ACTION
-        });
-        if let Some(cdata) = cdata {
-            body["cdata"] = cdata.into();
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/siteverify"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
-            .mount(&server)
-            .await;
-        assert!(
-            !gate(&server).verify(CLIENT, "token", None).await.unwrap(),
-            "{body}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn failure_json_refuses() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"success": false, "error-codes": ["invalid-input-response"]}),
-        ))
-        .mount(&server)
-        .await;
-    assert!(!gate(&server).verify(CLIENT, "bad", None).await.unwrap());
-}
-
-#[tokio::test]
-async fn an_operator_side_error_code_is_the_gates_own_failure() {
-    for code in OPERATOR_ERROR_CODES {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/siteverify"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"success": false, "error-codes": [code]})),
-            )
-            .mount(&server)
-            .await;
-        let err = gate(&server)
-            .verify(CLIENT, "token", None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains(code), "{code}: {err}");
-    }
-}
-
-#[tokio::test]
-async fn missing_or_empty_hostname_or_action_is_refused() {
-    for body in [
-        serde_json::json!({"success": true}),
-        serde_json::json!({"success": true, "hostname": "up.example.org"}),
-        serde_json::json!({"success": true, "action": TURNSTILE_ACTION}),
-        serde_json::json!({"success": true, "hostname": "up.example.org", "action": ""}),
-    ] {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/siteverify"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
-            .mount(&server)
-            .await;
-        assert!(
-            !gate(&server).verify(CLIENT, "token", None).await.unwrap(),
-            "{body}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn failure_refuses_even_with_matching_hostname_and_action() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/siteverify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": false,
-            "error-codes": ["timeout-or-duplicate"],
-            "hostname": "up.example.org",
-            "action": TURNSTILE_ACTION
-        })))
-        .mount(&server)
-        .await;
+#[test]
+fn a_solved_challenge_passes_once() {
+    let gate = gate();
+    let challenge = gate.challenge(CLIENT, NOW).unwrap();
+    let proof = solve(&challenge);
+    assert!(verify(&gate, CLIENT, &proof, NOW + 1));
+    assert_eq!(gate.spent_len(), 1);
     assert!(
-        !gate(&server)
-            .verify(CLIENT, "replayed", None)
-            .await
-            .unwrap()
+        !verify(&gate, CLIENT, &proof, NOW + 2),
+        "a payload passes only once"
     );
 }
 
-#[tokio::test]
-async fn page_carries_sitekey_client_and_escaped_brand() {
-    let server = MockServer::start().await;
-    let html = gate(&server).page(CLIENT);
-    assert!(html.contains("data-sitekey=\"KEY\""));
-    assert!(html.contains(&format!("data-action=\"{TURNSTILE_ACTION}\"")));
-    assert!(html.contains(&format!("data-cdata=\"{CLIENT}\"")));
-    assert!(html.contains(&CLIENT.to_string()));
+#[test]
+fn the_challenge_carries_the_client_terms_and_expiry() {
+    let challenge = gate().challenge(CLIENT, NOW).unwrap();
+    let p = &challenge.parameters;
+    assert_eq!(p.algorithm, ALGORITHM);
+    assert_eq!(p.cost, 1);
+    assert_eq!(p.data.client, CLIENT);
+    assert_eq!(p.expires_at, NOW + CHALLENGE_SECS);
+    assert_eq!(p.key_length, KEY_LENGTH);
+    assert_eq!(p.key_prefix, KEY_PREFIX);
+    assert_eq!(p.nonce.len(), 32);
+    assert_eq!(p.salt.len(), 32);
+    assert_eq!(challenge.signature.len(), 64);
+    let other = gate().challenge(CLIENT, NOW).unwrap();
+    assert_ne!(p.nonce, other.parameters.nonce);
+}
+
+/// The widget reads `parameters` with these camelCase names.
+#[test]
+fn the_challenge_json_uses_the_widgets_field_names() {
+    let json = serde_json::to_value(gate().challenge(CLIENT, NOW).unwrap()).unwrap();
+    let params = json["parameters"].as_object().unwrap();
+    let mut keys: Vec<&str> = params.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "algorithm",
+            "cost",
+            "data",
+            "expiresAt",
+            "keyLength",
+            "keyPrefix",
+            "nonce",
+            "salt"
+        ]
+    );
+    assert!(json["signature"].is_string());
+}
+
+#[test]
+fn a_challenge_for_another_client_is_refused() {
+    let gate = gate();
+    let proof = solve(&gate.challenge(Address::repeat_byte(0xbb), NOW).unwrap());
+    assert!(!verify(&gate, CLIENT, &proof, NOW));
+    assert_eq!(gate.spent_len(), 0);
+}
+
+#[test]
+fn an_expired_challenge_is_refused() {
+    let gate = gate();
+    let proof = solve(&gate.challenge(CLIENT, NOW).unwrap());
+    assert!(!verify(&gate, CLIENT, &proof, NOW + CHALLENGE_SECS));
+}
+
+#[test]
+fn a_challenge_from_another_onramp_is_refused() {
+    let proof = solve(&gate().challenge(CLIENT, NOW).unwrap());
+    assert!(
+        !verify(&gate(), CLIENT, &proof, NOW),
+        "another key signed it"
+    );
+}
+
+#[test]
+fn edited_parameters_break_the_signature() {
+    let gate = gate();
+    let mut challenge = gate.challenge(CLIENT, NOW).unwrap();
+    challenge.parameters.expires_at += 3_600;
+    assert!(!verify(&gate, CLIENT, &solve(&challenge), NOW));
+
+    let mut challenge = gate.challenge(CLIENT, NOW).unwrap();
+    challenge.parameters.data.client = Address::repeat_byte(0xcc);
+    assert!(!verify(
+        &gate,
+        Address::repeat_byte(0xcc),
+        &solve(&challenge),
+        NOW
+    ));
+}
+
+#[test]
+fn a_wrong_solution_is_refused() {
+    let gate = gate();
+    let challenge = gate.challenge(CLIENT, NOW).unwrap();
+    let nonce = hex::decode(&challenge.parameters.nonce).unwrap();
+    let salt = hex::decode(&challenge.parameters.salt).unwrap();
+    // A counter whose key lacks the prefix, with its true derived key.
+    let miss = (0..=u32::MAX)
+        .find(|&c| derive(&nonce, c, &salt, 1).first() != Some(&0))
+        .unwrap();
+    assert!(!verify(&gate, CLIENT, &proof(&challenge, miss), NOW));
+
+    // A claimed key that is not the derivation.
+    let good = solve(&challenge);
+    let mut payload: Payload = serde_json::from_slice(&STANDARD.decode(&good).unwrap()).unwrap();
+    payload.solution.derived_key = format!("00{}", "11".repeat(31));
+    let forged = STANDARD.encode(serde_json::to_vec(&payload).unwrap());
+    assert!(!verify(&gate, CLIENT, &forged, NOW));
+    assert_eq!(gate.spent_len(), 0);
+}
+
+#[test]
+fn malformed_proofs_are_refused() {
+    let gate = gate();
+    for proof in [
+        "",
+        "not base64!",
+        &STANDARD.encode("[]"),
+        &STANDARD.encode("{}"),
+    ] {
+        assert!(!verify(&gate, CLIENT, proof, NOW), "{proof:?}");
+    }
+}
+
+#[test]
+fn a_base64url_proof_passes_too() {
+    let gate = gate();
+    let challenge = gate.challenge(CLIENT, NOW).unwrap();
+    let json = STANDARD.decode(solve(&challenge)).unwrap();
+    assert!(verify(&gate, CLIENT, &URL_SAFE_NO_PAD.encode(json), NOW));
+}
+
+#[test]
+fn sweep_forgets_expired_passes() {
+    let gate = gate();
+    let proof = solve(&gate.challenge(CLIENT, NOW).unwrap());
+    assert!(verify(&gate, CLIENT, &proof, NOW));
+    gate.sweep(NOW + CHALLENGE_SECS - 1);
+    assert_eq!(gate.spent_len(), 1);
+    gate.sweep(NOW + CHALLENGE_SECS);
+    assert_eq!(gate.spent_len(), 0);
+}
+
+#[test]
+fn debug_leaves_the_key_and_template_out() {
+    let shown = format!("{:?}", gate());
+    assert!(shown.contains("cost"), "{shown}");
+    assert!(!shown.contains("key"), "{shown}");
+    assert!(!shown.contains("<html"), "{shown}");
+}
+
+#[test]
+fn page_carries_the_widget_the_challenge_url_and_escaped_brand() {
+    let html = gate().page(CLIENT);
+    assert!(html.contains(&format!("src=\"{DEFAULT_WIDGET_URL}\"")));
+    assert!(html.contains(&format!("challenge=\"/v1/altcha?client={CLIENT}\"")));
+    assert!(html.contains(&format!("const CLIENT = \"{CLIENT}\"")));
     assert!(html.contains("Acme &lt;Models&gt;"));
     assert!(!html.contains("{{"));
     // It posts to the fund route and tells a refused verification, a rate
@@ -193,6 +187,15 @@ async fn page_carries_sitekey_client_and_escaped_brand() {
     assert!(html.contains("Verification was not accepted."));
     assert!(html.contains("Too many attempts."));
     assert!(html.contains("The service is having a problem. Please try again later."));
+}
+
+#[test]
+fn the_widget_url_is_escaped_into_the_page() {
+    let gate = AltchaGate::new(1, "x".into(), "/w.js?a=1&b=\"2\"".into(), None).unwrap();
+    assert!(
+        gate.page(CLIENT)
+            .contains("src=\"/w.js?a=1&amp;b=&quot;2&quot;\"")
+    );
 }
 
 #[test]

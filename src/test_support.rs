@@ -1,6 +1,6 @@
-//! Fakes for the onramp's tests: a signer ([`FakeSigner`]) serving the
-//! `decdn sponsor` HTTP API, a Turnstile siteverify ([`FakeSiteverify`]), and
-//! a ready [`AppState`] over both, built the way production builds it.
+//! Fakes for the onramp's tests: a payment-chain JSON-RPC endpoint
+//! ([`FakeRpc`]), an ALTCHA solver ([`solve`], [`pass_gate`]), and a ready
+//! [`AppState`] over a fixed issuer key, built the way production builds it.
 //! Compiled for this crate's unit tests and, behind the `test-support`
 //! feature, for its integration tests.
 
@@ -11,46 +11,47 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
+use alloy_signer_local::PrivateKeySigner;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
-use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Form, Json, Router};
-use serde::Serialize;
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
 
-use crate::api::{ErrorCode, Health, MicroUsdc};
-use crate::config::{OnrampConfig, ReleasePin, TurnstileConfig};
-use crate::gate::TURNSTILE_ACTION;
+use crate::api::{MicroUsdc, routes};
+use crate::config::{AltchaConfig, OnrampConfig, ReleasePin};
+use crate::gate::{Challenge, DEFAULT_WIDGET_URL, Payload, Solution, derive};
 use crate::net::ClientIpSource;
-use crate::signer::{Info, IssueRequest, IssuedCapability, routes};
 use crate::state::{self, AppState};
-use crate::time::{Clock, SystemClock};
 
-/// The governance chain id of [`test_config`]: distinct from the pool chain
-/// of [`test_info`], so a test sees which chain each value names.
+/// The governance chain id of [`test_config`]: distinct from
+/// [`TEST_POOL_CHAIN_ID`], so a test sees which chain each value names.
 pub const TEST_GOVERNANCE_CHAIN_ID: u64 = 11_155_111;
 
-/// The bearer token every [`FakeSigner`] expects, and [`test_config`] sends.
-pub const TEST_SIGNER_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+/// The payment chain id every [`FakeRpc`] reports.
+pub const TEST_POOL_CHAIN_ID: u64 = 421_614;
 
-/// The [`Info`] every [`FakeSigner`] reports.
-pub const fn test_info() -> Info {
-    Info {
-        chain_id: 421_614,
-        payment_pool: Address::repeat_byte(0x22),
-    }
+/// The `PaymentPool` of [`test_config`].
+pub const TEST_PAYMENT_POOL: Address = Address::repeat_byte(0x22);
+
+/// The pool of [`test_config`].
+pub const TEST_POOL_ID: B256 = B256::repeat_byte(0x44);
+
+/// The issuer key the test states sign with.
+pub fn test_issuer_key() -> PrivateKeySigner {
+    PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap()
 }
 
-/// A valid [`OnrampConfig`] with no rate limits. Its signer URL and
-/// siteverify URL name no server: [`app_state_with_options`] points them at
-/// its fakes.
+/// A valid [`OnrampConfig`] with no rate limits and the cheapest ALTCHA. Its
+/// pool RPC URL names no server: [`app_state_with_options`] points it at its
+/// [`FakeRpc`]. Its keystore names no file: the test states take
+/// [`test_issuer_key`] directly.
 ///
 /// Also installs the process-wide rustls provider, so a test that builds a
 /// `reqwest::Client` after taking its config needs no call of its own.
@@ -59,21 +60,21 @@ pub fn test_config() -> OnrampConfig {
     OnrampConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         public_url: "https://up.example.org".into(),
-        signer_url: "http://127.0.0.1:1".into(),
-        signer_token: TEST_SIGNER_TOKEN.into(),
+        pool_id: TEST_POOL_ID,
+        payment_pool: TEST_PAYMENT_POOL,
+        issuer_keystore: "/nonexistent/keystore.json".into(),
+        issuer_password: "pw".into(),
         governance_rpc_url: "https://governance-rpc.example".into(),
         governance_chain_id: TEST_GOVERNANCE_CHAIN_ID,
-        pool_rpc_url: "https://rpc.example".into(),
+        pool_rpc_url: "http://127.0.0.1:1".into(),
         capacity_bond: Address::repeat_byte(0x33),
         spending_cap: MicroUsdc(5_000_000),
         ttl_secs: 172_800,
         brand_name: "deCDN".into(),
         gate_template: None,
-        turnstile: TurnstileConfig {
-            secret: "secret".into(),
-            sitekey: "TEST_SITEKEY".into(),
-            expected_hostname: "up.example.org".into(),
-            siteverify_url: "http://127.0.0.1:1/siteverify".into(),
+        altcha: AltchaConfig {
+            cost: 1,
+            widget_url: DEFAULT_WIDGET_URL.into(),
         },
         client_ip: ClientIpSource::Peer,
         fund_rate_per_min: 0,
@@ -102,209 +103,187 @@ pub async fn serve(app: Router) -> String {
     url
 }
 
-/// How a [`FakeSigner`] answers `POST /v1/capabilities`.
+/// How a [`FakeRpc`] answers `isIssuer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignerMode {
-    /// Sign a fresh `dcap1:FAKE<n>` token with the requested terms.
-    Issue,
-    /// `401 unauthorized`, as for a wrong token.
-    Unauthorized,
-    /// `500 internal`, as for a failed signing or chain call.
-    Internal,
+#[repr(u8)]
+pub enum RpcMode {
+    /// `true`: the key is an active issuer.
+    Issuer = 0,
+    /// `false`: the key is not, or no longer, an issuer.
+    NotIssuer = 1,
+    /// A JSON-RPC error, as for a reverted call.
+    Error = 2,
+    /// `0x`: no contract at the address.
+    Empty = 3,
 }
 
-/// The `decdn sponsor` signer API over HTTP, in memory. It checks the bearer
-/// token and the request body as the real signer does (`401 unauthorized`,
-/// `400 bad_request`, `400 zero`), and signs `dcap1:FAKE<n>` tokens carrying
-/// the requested terms.
+/// A payment-chain JSON-RPC endpoint, in memory: `eth_chainId` reports
+/// [`TEST_POOL_CHAIN_ID`], and `eth_call` answers `isIssuer` as its mode
+/// says. It records the last `eth_call` it was sent.
 #[derive(Debug)]
-pub struct FakeSigner {
-    mode: Mutex<SignerMode>,
-    issued: AtomicUsize,
-    last_request: Mutex<Option<IssueRequest>>,
+pub struct FakeRpc {
+    mode: AtomicU8,
+    called: AtomicBool,
+    last_call: std::sync::Mutex<Option<Value>>,
 }
 
-impl FakeSigner {
-    /// Start a fake signer answering as `mode`; returns it and its base URL.
-    pub async fn start(mode: SignerMode) -> (Arc<Self>, String) {
-        let signer = Arc::new(Self {
-            mode: Mutex::new(mode),
-            issued: AtomicUsize::new(0),
-            last_request: Mutex::new(None),
+impl FakeRpc {
+    /// Start a fake answering as `mode`; returns it and its URL.
+    pub async fn start(mode: RpcMode) -> (Arc<Self>, String) {
+        let rpc = Arc::new(Self {
+            mode: AtomicU8::new(mode as u8),
+            called: AtomicBool::new(false),
+            last_call: std::sync::Mutex::new(None),
         });
         let app = Router::new()
-            .route(routes::CAPABILITIES, post(fake_issue))
-            .route(routes::INFO, get(fake_info))
-            .route("/healthz", get(|| async { Json(Health { ok: true }) }))
-            .route("/metrics", get(|| async { "" }))
-            .with_state(signer.clone());
+            .route("/", post(fake_rpc))
+            .with_state(rpc.clone());
         let url = serve(app).await;
-        (signer, url)
+        (rpc, url)
     }
 
-    /// Answer every later request as `mode`.
-    pub fn set_mode(&self, mode: SignerMode) {
-        *self.mode.lock().unwrap() = mode;
+    /// The params of the last `eth_call`, if any.
+    pub fn last_call(&self) -> Option<Value> {
+        self.last_call.lock().unwrap().clone()
     }
 
-    /// Tokens signed so far.
-    pub fn issued_count(&self) -> usize {
-        self.issued.load(Ordering::SeqCst)
+    /// Whether any request reached the fake.
+    pub fn called(&self) -> bool {
+        self.called.load(Ordering::SeqCst)
     }
 
-    /// The last well-formed `POST /v1/capabilities` body, if any.
-    pub fn last_request(&self) -> Option<IssueRequest> {
-        self.last_request.lock().unwrap().clone()
+    fn mode(&self) -> RpcMode {
+        match self.mode.load(Ordering::SeqCst) {
+            0 => RpcMode::Issuer,
+            1 => RpcMode::NotIssuer,
+            2 => RpcMode::Error,
+            _ => RpcMode::Empty,
+        }
     }
 }
 
-fn authorized(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        == Some(format!("Bearer {TEST_SIGNER_TOKEN}").as_str())
-}
-
-async fn fake_issue(
-    State(signer): State<Arc<FakeSigner>>,
-    headers: HeaderMap,
-    body: Result<Json<IssueRequest>, JsonRejection>,
-) -> Response {
-    let mode = *signer.mode.lock().unwrap();
-    if mode == SignerMode::Unauthorized || !authorized(&headers) {
-        return ErrorCode::Unauthorized.into_response();
-    }
-    let Ok(Json(req)) = body else {
-        return ErrorCode::BadRequest.into_response();
+async fn fake_rpc(State(rpc): State<Arc<FakeRpc>>, Json(req): Json<Value>) -> Response {
+    rpc.called.store(true, Ordering::SeqCst);
+    let id = req["id"].clone();
+    let result = match req["method"].as_str() {
+        Some("eth_chainId") => json!(format!("{TEST_POOL_CHAIN_ID:#x}")),
+        Some("eth_call") => {
+            *rpc.last_call.lock().unwrap() = Some(req["params"].clone());
+            match rpc.mode() {
+                RpcMode::Issuer => json!(format!("0x{}", "0".repeat(63) + "1")),
+                RpcMode::NotIssuer => json!(format!("0x{}", "0".repeat(64))),
+                RpcMode::Empty => json!("0x"),
+                RpcMode::Error => {
+                    return Json(json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": { "code": 3, "message": "execution reverted" },
+                    }))
+                    .into_response();
+                }
+            }
+        }
+        _ => {
+            return Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": "method not found" },
+            }))
+            .into_response();
+        }
     };
-    if req.spending_cap.0 == 0 || req.ttl_secs == 0 {
-        return ErrorCode::Zero.into_response();
-    }
-    *signer.last_request.lock().unwrap() = Some(req.clone());
-    if mode == SignerMode::Internal {
-        return ErrorCode::Internal.into_response();
-    }
-    let n = signer.issued.fetch_add(1, Ordering::SeqCst) + 1;
-    Json(IssuedCapability {
-        token: format!("dcap1:FAKE{n}"),
-        spending_cap: req.spending_cap,
-        expiry: SystemClock.now_unix() + req.ttl_secs,
-    })
-    .into_response()
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
 }
 
-async fn fake_info(headers: HeaderMap) -> Response {
-    if !authorized(&headers) {
-        return ErrorCode::Unauthorized.into_response();
-    }
-    Json(test_info()).into_response()
+/// Solve `challenge` as the widget does, and return the proof the gate page
+/// posts: the base64 of the payload's JSON.
+pub fn solve(challenge: &Challenge) -> String {
+    let p = &challenge.parameters;
+    let nonce = hex::decode(&p.nonce).unwrap();
+    let salt = hex::decode(&p.salt).unwrap();
+    let prefix = hex::decode(&p.key_prefix).unwrap();
+    let counter = (0..=u32::MAX)
+        .find(|&c| derive(&nonce, c, &salt, p.cost).starts_with(&prefix))
+        .unwrap();
+    proof(challenge, counter)
 }
 
-/// Cloudflare's siteverify, in memory. A passing fake accepts a token as
-/// minted on the page for the key it names: it reports the token itself as
-/// the widget's cdata, so a test passes the gate for `client` by posting
-/// `client`'s address as the proof. A refusing fake answers every token
-/// `invalid-input-response`.
-#[derive(Debug)]
-pub struct FakeSiteverify {
-    pass: AtomicBool,
-    hostname: String,
-    last_ip: Mutex<Option<IpAddr>>,
-}
-
-#[derive(Serialize)]
-struct SiteVerifyAnswer {
-    success: bool,
-    hostname: String,
-    action: &'static str,
-    cdata: String,
-    #[serde(rename = "error-codes")]
-    error_codes: Vec<&'static str>,
-}
-
-impl FakeSiteverify {
-    /// Start a fake that passes (`pass`) or refuses every token, reporting
-    /// `hostname` for the ones it passes; returns it and its siteverify URL.
-    pub async fn start(pass: bool, hostname: &str) -> (Arc<Self>, String) {
-        let fake = Arc::new(Self {
-            pass: AtomicBool::new(pass),
-            hostname: hostname.to_owned(),
-            last_ip: Mutex::new(None),
-        });
-        let app = Router::new()
-            .route("/siteverify", post(fake_siteverify))
-            .with_state(fake.clone());
-        let url = format!("{}/siteverify", serve(app).await);
-        (fake, url)
-    }
-
-    /// The `remoteip` of the last siteverify call, if it carried one.
-    pub fn last_ip(&self) -> Option<IpAddr> {
-        *self.last_ip.lock().unwrap()
-    }
-}
-
-async fn fake_siteverify(
-    State(fake): State<Arc<FakeSiteverify>>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Json<SiteVerifyAnswer> {
-    *fake.last_ip.lock().unwrap() = form.get("remoteip").and_then(|ip| ip.parse().ok());
-    let pass = fake.pass.load(Ordering::SeqCst);
-    Json(SiteVerifyAnswer {
-        success: pass,
-        hostname: fake.hostname.clone(),
-        action: TURNSTILE_ACTION,
-        cdata: form.get("response").cloned().unwrap_or_default(),
-        error_codes: if pass {
-            vec![]
-        } else {
-            vec!["invalid-input-response"]
+/// The proof for `challenge` claiming `counter`, whether or not it solves it.
+pub fn proof(challenge: &Challenge, counter: u32) -> String {
+    let p = &challenge.parameters;
+    let derived = derive(
+        &hex::decode(&p.nonce).unwrap(),
+        counter,
+        &hex::decode(&p.salt).unwrap(),
+        p.cost,
+    );
+    let payload = Payload {
+        challenge: challenge.clone(),
+        solution: Solution {
+            counter,
+            derived_key: hex::encode(derived),
         },
-    })
+    };
+    STANDARD.encode(serde_json::to_vec(&payload).unwrap())
 }
 
-/// How [`app_state_with_options`] sets up its fakes.
+/// Pass the gate of the onramp at `onramp` for `client` over HTTP, as the
+/// gate page does: fetch a challenge, solve it, and post the proof. Returns
+/// the `POST /v1/fund` response.
+pub async fn pass_gate(onramp: &str, client: &str) -> reqwest::Response {
+    let http = reqwest::Client::new();
+    let challenge: Challenge = http
+        .get(format!("{onramp}{}?client={client}", routes::ALTCHA))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    http.post(format!("{onramp}{}", routes::FUND))
+        .json(&json!({ "client": client, "proof": solve(&challenge) }))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A proof that passes `state`'s gate for `client` once.
+pub fn proof_for(state: &AppState, client: Address) -> String {
+    solve(
+        &state
+            .gate
+            .challenge(client, state.clock.now_unix())
+            .unwrap(),
+    )
+}
+
+/// How [`app_state_with_options`] sets up its fake.
 #[derive(Debug)]
 pub struct FakeOptions {
-    /// Whether the [`FakeSiteverify`] passes every token.
-    pub gate_passes: bool,
-    /// How the [`FakeSigner`] answers `POST /v1/capabilities`.
-    pub signer: SignerMode,
-    /// The configuration the state is built from; its signer and siteverify
-    /// URLs are replaced with the fakes'.
+    /// How the [`FakeRpc`] answers `isIssuer`.
+    pub rpc: RpcMode,
+    /// The configuration the state is built from; its pool RPC URL is
+    /// replaced with the fake's.
     pub config: OnrampConfig,
 }
 
 impl Default for FakeOptions {
     fn default() -> Self {
         Self {
-            gate_passes: true,
-            signer: SignerMode::Issue,
+            rpc: RpcMode::Issuer,
             config: test_config(),
         }
     }
 }
 
-/// The fakes behind an [`AppState`], for tests to inspect.
-#[derive(Debug)]
-pub struct Fakes {
-    /// The fake signer.
-    pub signer: Arc<FakeSigner>,
-    /// The fake siteverify behind the gate.
-    pub siteverify: Arc<FakeSiteverify>,
-}
-
-/// An `AppState` over a fake signer and siteverify, built the way
-/// production builds it (`state::build`).
-pub async fn app_state_with_options(opts: FakeOptions) -> (AppState, Fakes) {
+/// An `AppState` over a [`FakeRpc`] and [`test_issuer_key`], built the way
+/// production builds it after decrypting the key (`state::with_key`).
+pub async fn app_state_with_options(opts: FakeOptions) -> (AppState, Arc<FakeRpc>) {
     let mut config = opts.config;
-    let (signer, signer_url) = FakeSigner::start(opts.signer).await;
-    let (siteverify, siteverify_url) =
-        FakeSiteverify::start(opts.gate_passes, &config.turnstile.expected_hostname).await;
-    config.signer_url = signer_url;
-    config.turnstile.siteverify_url = siteverify_url;
-    let state = state::build(&config, reqwest::Client::new()).await.unwrap();
-    (state, Fakes { signer, siteverify })
+    let (rpc, url) = FakeRpc::start(opts.rpc).await;
+    config.pool_rpc_url = url;
+    let state = state::with_key(&config, test_issuer_key(), reqwest::Client::new())
+        .await
+        .unwrap();
+    (state, rpc)
 }
 
 /// An [`AppState`] over the default [`FakeOptions`].

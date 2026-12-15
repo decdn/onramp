@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{BRAND_NAME}}: start your download</title>
-<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+<script async defer type="module" src="{{WIDGET_URL}}"></script>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
   #done { display: none; }
@@ -15,9 +15,11 @@
 </head>
 <body>
 <h1>{{BRAND_NAME}}</h1>
-<p>Verify you are not a robot to receive a sponsored allowance for your download.</p>
+<p>Verify your browser to receive a sponsored allowance for your download.</p>
 
-<div class="cf-turnstile" data-sitekey="{{SITEKEY}}" data-action="{{ACTION}}" data-cdata="{{CDATA}}" data-callback="onTurnstileToken"></div>
+<form id="gate">
+  <altcha-widget challenge="{{CHALLENGE_URL}}" name="altcha" auto="onload"></altcha-widget>
+</form>
 
 <p id="done">You can return to your terminal.</p>
 <p id="refused">Verification was not accepted. Please refresh and try again.</p>
@@ -26,28 +28,34 @@
 
 <script>
   const CLIENT = "{{CLIENT}}";
+  let sent = false;
 
-  function onTurnstileToken(token) {
+  function show(id) {
+    document.getElementById(id).style.display = "block";
+  }
+
+  function fund(payload) {
+    if (sent || !payload) return;
+    sent = true;
     fetch("/v1/fund", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ client: CLIENT, proof: token }),
+      body: JSON.stringify({ client: CLIENT, proof: payload }),
     })
       .then((resp) => {
-        if (resp.ok) {
-          document.getElementById("done").style.display = "block";
-        } else if (resp.status === 403) {
-          document.getElementById("refused").style.display = "block";
-        } else if (resp.status === 429) {
-          document.getElementById("busy").style.display = "block";
-        } else {
-          document.getElementById("error").style.display = "block";
-        }
+        if (resp.ok) show("done");
+        else if (resp.status === 403) show("refused");
+        else if (resp.status === 429) show("busy");
+        else show("error");
       })
-      .catch(() => {
-        document.getElementById("error").style.display = "block";
-      });
+      .catch(() => show("error"));
   }
+
+  document.querySelector("altcha-widget").addEventListener("statechange", (ev) => {
+    if (ev.detail && ev.detail.state === "verified") {
+      fund(ev.detail.payload || new FormData(document.getElementById("gate")).get("altcha"));
+    }
+  });
 </script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 //! `assets/decdn.sh` as the onramp serves it, run for real against that
-//! onramp over HTTP (fake signer and siteverify), `file://` releases and a stub
+//! onramp over HTTP (a fake payment-chain RPC, its real ALTCHA gate and
+//! issuer), `file://` releases and a stub
 //! `decdn`: the install skips binaries already at the pin, it says how to
 //! put `~/.local/bin` on PATH when it is missing, and `get` passes
 //! the gate once per download, resumes a failed one without it, replaces a
@@ -27,8 +28,10 @@ use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use onramp::api::ErrorCode;
+use onramp::grants::GrantCache;
+use onramp::issuer::Issuer;
 use onramp::test_support::{
-    FakeOptions, Fakes, STUB_DECDN, app_state_with_options, publish_release, test_config,
+    FakeOptions, STUB_DECDN, app_state_with_options, pass_gate, publish_release, test_config,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -60,7 +63,11 @@ struct Fixture {
     stub: PathBuf,
     script: PathBuf,
     onramp: String,
-    fakes: Fakes,
+    issuer: Arc<Issuer>,
+    /// The onramp's hand-offs, to read the token it signed for a key.
+    grants: Arc<GrantCache>,
+    /// The pool RPC URL the installers carry: the fake's.
+    pool_rpc: String,
     /// `GET /v1/capability` requests still to answer with 429.
     busy: Arc<AtomicUsize>,
 }
@@ -84,11 +91,14 @@ impl Fixture {
         config.public_url.clone_from(&onramp);
         config.releases_base = format!("file://{}", releases.display());
         config.decdn_release.sums_sha256 = sums;
-        let (state, fakes) = app_state_with_options(FakeOptions {
+        let (state, _) = app_state_with_options(FakeOptions {
             config,
             ..FakeOptions::default()
         })
         .await;
+        let issuer = Arc::clone(&state.issuer);
+        let grants = Arc::clone(&state.grants);
+        let pool_rpc = state.profile.pool_rpc_url.clone();
         let busy = Arc::new(AtomicUsize::new(0));
         let left = Arc::clone(&busy);
         let app = onramp::http::router(state).layer(axum::middleware::from_fn(
@@ -129,7 +139,9 @@ impl Fixture {
             stub,
             script,
             onramp,
-            fakes,
+            issuer,
+            grants,
+            pool_rpc,
             busy,
         }
     }
@@ -158,14 +170,8 @@ impl Fixture {
             let mut stdout = String::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 if let Some((_, client)) = line.split_once("/fund?client=") {
-                    // The fake siteverify passes a token naming the key.
-                    let client = client.trim();
-                    let resp = reqwest::Client::new()
-                        .post(format!("{onramp}/v1/fund"))
-                        .json(&serde_json::json!({ "client": client, "proof": client }))
-                        .send()
-                        .await
-                        .unwrap();
+                    // Solve the key's challenge, as the page's widget does.
+                    let resp = pass_gate(&onramp, client.trim()).await;
                     assert!(resp.status().is_success(), "{}", resp.status());
                 }
                 stdout.push_str(&line);
@@ -226,6 +232,14 @@ impl Fixture {
 
     fn gate_link(&self, n: u64) -> String {
         format!("{}/fund?client={}", self.onramp, stub_address(n))
+    }
+
+    /// The token the onramp signed for the `n`th key the stub made.
+    fn token(&self, n: u64) -> String {
+        self.grants
+            .get(stub_address(n).parse().unwrap(), 0)
+            .unwrap()
+            .token
     }
 }
 
@@ -326,17 +340,19 @@ async fn get_passes_the_gate_and_runs_decdn_with_the_capability() {
     assert_eq!(
         fx.calls(),
         [format!(
-            "get {uri} -o out dir --capability dcap1:FAKE1 \
+            "get {uri} -o out dir --capability {} \
              --keystore {}/keystore.json --keystore-password-file {}/password \
              --data-dir {} --governance-rpc-url https://governance-rpc.example \
              --governance-chain-id 11155111 --capacity-bond-address {bond} \
-             --pool eip155:421614:{pool} --pool-rpc-url https://rpc.example",
+             --pool eip155:421614:{pool} --pool-rpc-url {}",
+            fx.token(1),
             state.display(),
             state.display(),
             shared.display(),
+            fx.pool_rpc,
         )]
     );
-    assert_eq!(fx.fakes.signer.issued_count(), 1);
+    assert_eq!(fx.issuer.issued(), 1);
     assert!(!state.exists(), "state is deleted after a good download");
     assert!(!fx.sponsored().join("decdn.lock").exists());
     assert!(
@@ -360,7 +376,7 @@ async fn a_rate_limited_capability_check_is_retried() {
         "{}",
         run.stderr
     );
-    assert_eq!(fx.fakes.signer.issued_count(), 1);
+    assert_eq!(fx.issuer.issued(), 1);
     assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
 }
 
@@ -395,7 +411,7 @@ async fn every_argument_after_the_uri_reaches_decdn_as_given() {
     for (call, start) in calls.iter().zip(&expected) {
         assert!(call.starts_with(start), "{call}");
         assert!(
-            call.ends_with(" --pool-rpc-url https://rpc.example"),
+            call.ends_with(&format!(" --pool-rpc-url {}", fx.pool_rpc)),
             "{call}"
         );
     }
@@ -416,7 +432,7 @@ async fn a_failed_download_resumes_with_the_same_key_and_capability() {
     let state = fx.state();
     assert_eq!(
         fs::read_to_string(state.join("capability")).unwrap(),
-        "dcap1:FAKE1"
+        fx.token(1)
     );
     assert!(
         fs::read_to_string(state.join("expiry"))
@@ -435,13 +451,13 @@ async fn a_failed_download_resumes_with_the_same_key_and_capability() {
     let stdout = fx.run_ok(&GET, &[]).await;
     assert!(!stdout.contains("Open this link"), "{stdout}");
     assert_eq!(fx.keys_made(), 1);
-    assert_eq!(fx.fakes.signer.issued_count(), 1);
+    assert_eq!(fx.issuer.issued(), 1);
     let calls = fx.calls();
     assert_eq!(calls.len(), 2);
     assert!(
         calls
             .iter()
-            .all(|c| c.contains("--capability dcap1:FAKE1 "))
+            .all(|c| c.contains(&format!("--capability {} ", fx.token(1))))
     );
     assert!(!state.exists());
 }
@@ -457,7 +473,7 @@ async fn a_capability_near_expiry_is_replaced_with_a_new_key() {
     let stdout = fx.run_ok(&GET, &[]).await;
     assert!(stdout.contains(&fx.gate_link(2)), "{stdout}");
     assert_eq!(fx.keys_made(), 2);
-    assert!(fx.calls()[1].contains("--capability dcap1:FAKE2 "));
+    assert!(fx.calls()[1].contains(&format!("--capability {} ", fx.token(2))));
 }
 
 #[tokio::test]

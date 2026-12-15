@@ -1,15 +1,16 @@
-//! `GET /fund` (the gate page) and `POST /v1/fund` (pass the gate, then get
-//! a capability for the client's key from the signer; idempotent per key
-//! while the held capability is valid).
+//! `GET /fund` (the gate page), `GET /v1/altcha` (a challenge for that
+//! page's widget) and `POST /v1/fund` (pass the gate, then get a capability
+//! for the client's key; idempotent per key while the held capability is
+//! valid).
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
+use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse, Response};
 
 use crate::api::{CapabilityResponse, ClientQuery, ErrorBody, ErrorCode, FundRequest};
 use crate::net::ClientIp;
-use crate::signer::SignerError;
 use crate::state::AppState;
 
 /// `GET /fund`: the gate page for `client`, or `400` without a valid
@@ -24,9 +25,37 @@ pub async fn page(
     Html(state.gate.page(client)).into_response()
 }
 
+/// `GET /v1/altcha`: a fresh challenge funding `client`, or `400` without a
+/// valid `client` query. Never cached: each challenge passes once.
+pub async fn challenge(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    query: Result<Query<ClientQuery>, QueryRejection>,
+) -> Response {
+    let now = state.clock.now_unix();
+    if !state.poll_limit.allow(ip, now) {
+        return ErrorCode::RateLimited.into_response();
+    }
+    let Ok(Query(ClientQuery { client })) = query else {
+        return ErrorCode::BadRequest.into_response();
+    };
+    match state.gate.challenge(client, now) {
+        Ok(challenge) => {
+            let mut resp = Json(challenge).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => {
+            tracing::error!("altcha challenge failed: {e:#}");
+            ErrorCode::Internal.into_response()
+        }
+    }
+}
+
 /// `POST /v1/fund`: check the gate's proof, then hand back the capability
-/// held for the client or one newly signed by the signer, and hold it for
-/// the polling installer.
+/// held for the client or a newly signed one, and hold it for the polling
+/// installer.
 pub async fn submit(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -41,7 +70,7 @@ pub async fn submit(
     };
     let client = req.client;
 
-    match state.gate.verify(client, &req.proof, ip).await {
+    match state.gate.verify(client, &req.proof, ip, now) {
         Ok(true) => {}
         Ok(false) => return Err(ErrorCode::GateFailed.into()),
         Err(e) => {
@@ -51,13 +80,7 @@ pub async fn submit(
     }
 
     // Idempotent: a key that already holds a still-valid capability gets it
-    // back without a signer call. Otherwise the signer signs a fresh one with
-    // the configured terms.
-    //
-    // Two concurrent requests for the same key can both miss here and both
-    // call the signer. That is benign: each token is validly signed for the
-    // same key and pool, the later `put` wins, and the installer reads back
-    // whatever `GET /v1/capability` returns.
+    // back. Otherwise the issuer signs a fresh one with the configured terms.
     if let Some(held) = state.grants.get(client, now) {
         return Ok(Json(CapabilityResponse {
             token: held.token,
@@ -65,19 +88,11 @@ pub async fn submit(
         }));
     }
 
-    let issued = match state.signer.issue(&state.terms.request(client)).await {
-        Ok(issued) => issued,
-        Err(SignerError::Unavailable(e)) => {
-            tracing::warn!("signer unavailable: {e}");
-            return Err(ErrorCode::Upstream.into());
-        }
-        Err(e @ SignerError::Rejected { .. }) => {
-            tracing::error!(
-                "{e}; check ONRAMP_SIGNER_TOKEN, ONRAMP_SPENDING_CAP_MICRO_USDC and ONRAMP_TTL_SECS"
-            );
-            return Err(ErrorCode::Internal.into());
-        }
-    };
+    let issued = state.issuer.issue(client, state.terms, now).map_err(|e| {
+        tracing::error!("signing a capability failed: {e}");
+        ErrorBody::from(ErrorCode::Internal)
+    })?;
+    tracing::info!(%client, expiry = issued.expiry, "capability issued");
     let response = CapabilityResponse {
         token: issued.token.clone(),
         expiry: issued.expiry,
