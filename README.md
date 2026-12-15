@@ -20,7 +20,7 @@ change the code.
 ```text
  user's machine                        ─────────── your servers ───────────         chain
 ┌─────────────────┐ GET /v1/capability ┌──────────────────┐
-│ decdn.sh / .ps1 │ ─────────────────▶ │ onramp           │  isIssuer (startup)
+│ decdn.sh / .ps1 │ ─────────────────▶ │ onramp           │  issuer check (every 5 min)
 │ (throwaway key  │ ◀── installers ─── │ gate · signs ·   │ ──────────────────▶ PaymentPool
 │  per download)  │                    │ hand-off         │                     (your pool)
 └────────┬────────┘                    └─────────▲────────┘                          ▲
@@ -56,8 +56,8 @@ and the pool owner's key lives on neither.
    decdn pool set-issuer --pool-id <pool id> --issuer <issuer address>
    ```
 
-   The onramp checks at startup that its key is an issuer of the pool, and
-   exits with this command in its error if it is not.
+   The onramp checks at startup that its key is an active issuer of the
+   pool, and exits with this command in its error if it is not.
 3. Make the keeper's key the same way, on the keeper's machine, and name it
    an issuer too. It is a second issuer, separate from the onramp's. Fund its
    wallet with USDC for top-ups and ETH for gas. The keeper refuses a pool its
@@ -98,8 +98,13 @@ and the pool owner's key lives on neither.
 
 At startup the onramp reads the payment chain's id from
 `ONRAMP_POOL_RPC_URL`, for the capability signatures and the installers, and
-checks `isIssuer` for its key. It exits if either fails, so run it under a
-supervisor that restarts it.
+checks that its key is an active issuer of the pool. It exits if either
+fails, so run it under a supervisor that restarts it. It rechecks the key
+every five minutes while it runs. Once the owner revokes the key, the onramp
+signs nothing more and `POST /v1/fund` answers `500`, until the owner names
+the key again. A failed recheck keeps the last answer. Errors name the RPC
+endpoint by host only, so a provider URL with an API key in its path stays
+out of the logs.
 
 ## Configuration
 
@@ -119,7 +124,7 @@ Every setting is a flag and an `ONRAMP_*` environment variable
 | `ONRAMP_GOVERNANCE_CHAIN_ID` | required | Governance chain id (Ethereum L1) |
 | `ONRAMP_GOVERNANCE_RPC_URL` | required | Public RPC endpoint users' `decdn` finds nodes and checks their signatures through, on the governance chain |
 | `ONRAMP_CAPACITY_BOND_ADDR` | required | `CapacityBond` contract on the governance chain, for node discovery |
-| `ONRAMP_POOL_RPC_URL` | required | Public RPC endpoint of the pool's payment chain. Users' `decdn` pays through it; the onramp reads the chain id and checks its issuer key through it at startup |
+| `ONRAMP_POOL_RPC_URL` | required | Public RPC endpoint of the pool's payment chain. Users' `decdn` pays through it; the onramp reads the chain id and checks its issuer key through it, at startup and every five minutes |
 | `ONRAMP_DECDN_RELEASE`, `ONRAMP_DECDN_SUMS_SHA256` | required | `decdn` release the installers install (`v0.4.0` or later; the onramp refuses an older one), and the SHA-256 of its `SHA256SUMS` |
 | `ONRAMP_ALTCHA_COST` | `5000` | PBKDF2 iterations per attempt of the proof of work; above zero ([below](#the-gate)) |
 | `ONRAMP_ALTCHA_WIDGET_URL` | `/assets/altcha-3.9.0.min.js` | The ALTCHA widget script the gate page loads: the onramp's own copy, another path on your host, or an `http(s)` URL |
@@ -279,7 +284,7 @@ the service failed.
 | Secret | Where | Can do |
 |---|---|---|
 | Pool owner key | the owner's machine only | Everything on the pool, including naming and revoking issuers |
-| Onramp issuer key | the onramp | Sign a capability for any key, with any terms, while it is an issuer; holds no funds |
+| Onramp issuer key | the onramp | Sign a capability for any key, with any terms, while it is an issuer and through the dispute window after its revocation; holds no funds |
 | Keeper wallet | the keeper | Top the pool up from its own balance |
 | A download key | the user's machine, one per download | Spend up to its capability's cap, until it expires |
 
@@ -296,16 +301,22 @@ What bounds a loss:
   it gets can spend its full cap, so size the pool's funding for that.
 
 If the onramp host is breached, revoke its issuer key from the owner's
-machine (`decdn pool revoke-issuer`). Capabilities it already signed stay
-valid until they expire, bounded by their caps and the pool's balance. Every
+machine (`decdn pool revoke-issuer`). Revocation takes full effect when the
+pool's dispute window ends. Until then, a node can still register any
+capability the key signs, including new ones a thief signs after the
+revocation. Each capability registered by then stays valid until its own
+expiry. Both are bounded by their caps and the pool's balance. To stop the
+spending sooner, stop the keeper, so the pool is not refilled. Every
 response forbids framing, so another site cannot embed the gate.
 
 Hardening checklist:
 
 - Keep the pool owner's key off both hosts; the onramp and the keeper need
   only issuer keys.
-- Give the keeper a key of its own, so a breach of the onramp cannot drain
-  the keeper's wallet.
+- Give the keeper a key of its own, so a thief on the onramp host cannot
+  sign top-ups from the keeper's wallet. A stolen onramp key still drains
+  the pool through capabilities, and the keeper refills the pool from its
+  wallet while it runs; the wallet's balance is what bounds that.
 - Give the keystores and passwords as files (`_FILE`, systemd credentials,
   Docker secrets). `Debug` output never prints the key.
 - Pin releases: the installers check each release's `SHA256SUMS` against

@@ -352,10 +352,13 @@ impl OnrampConfig {
         );
         let widget_url = args.altcha_widget_url;
         anyhow::ensure!(
-            widget_url.starts_with('/')
+            // `//host/x.js` is a scheme-relative URL to another host, not a
+            // path on this one.
+            (widget_url.starts_with('/') && !widget_url.starts_with("//"))
                 || reqwest::Url::parse(&widget_url)
                     .is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
-            "ONRAMP_ALTCHA_WIDGET_URL must be an http(s) URL or a path starting with '/'"
+            "ONRAMP_ALTCHA_WIDGET_URL must be an http(s) URL or a path starting with a \
+             single '/'"
         );
         Ok(Self {
             bind: args.bind,

@@ -55,7 +55,7 @@ pub async fn challenge(
 
 /// `POST /v1/fund`: check the gate's proof, then hand back the capability
 /// held for the client or a newly signed one, and hold it for the polling
-/// installer.
+/// installer. `500` while the issuer key is not an active issuer.
 pub async fn submit(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -69,6 +69,16 @@ pub async fn submit(
         return Err(ErrorCode::BadRequest.into());
     };
     let client = req.client;
+
+    // Before the gate, so a person's solved challenge is not spent on a
+    // request the onramp cannot fund.
+    if !state.issuer.is_active() {
+        tracing::error!(
+            issuer = %state.issuer.address(),
+            "refusing to fund: the issuer key is not an active issuer of the pool"
+        );
+        return Err(ErrorCode::Internal.into());
+    }
 
     match state.gate.verify(client, &req.proof, ip, now) {
         Ok(true) => {}

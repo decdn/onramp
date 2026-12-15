@@ -133,7 +133,12 @@ fn the_altcha_settings_are_checked() {
 
     let err = OnrampConfig::from_args(args(&["--altcha-cost", "0"]).unwrap()).unwrap_err();
     assert!(err.to_string().contains("ONRAMP_ALTCHA_COST"), "{err}");
-    for bad in ["javascript:alert(1)", "altcha.js", "ftp://x/altcha.js"] {
+    for bad in [
+        "javascript:alert(1)",
+        "altcha.js",
+        "ftp://x/altcha.js",
+        "//cdn.example/altcha.js",
+    ] {
         let err =
             OnrampConfig::from_args(args(&["--altcha-widget-url", bad]).unwrap()).unwrap_err();
         assert!(

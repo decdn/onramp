@@ -22,6 +22,8 @@ pub struct AppState {
     pub gate: Arc<AltchaGate>,
     /// Signs capabilities with the pool's issuer key.
     pub issuer: Arc<Issuer>,
+    /// The payment-chain endpoint [`AppState::recheck_issuer`] reads.
+    pub rpc: Rpc,
     /// Capabilities issued and waiting for the polling installer.
     pub grants: Arc<GrantCache>,
     /// The terms of every capability.
@@ -41,6 +43,37 @@ pub struct AppState {
     pub fund_limit: Arc<RateLimiter>,
     /// Per-address limit on `GET /v1/capability` and `GET /v1/altcha`.
     pub poll_limit: Arc<RateLimiter>,
+}
+
+impl AppState {
+    /// Read whether the issuer key is still an active issuer of the pool and
+    /// record the answer: an inactive issuer signs nothing, and
+    /// `POST /v1/fund` answers `500` until the pool owner names the key
+    /// again. A failed read keeps the last answer.
+    pub async fn recheck_issuer(&self) {
+        let pool = self.issuer.pool();
+        let address = self.issuer.address();
+        match self
+            .rpc
+            .issuer_active(pool.payment_pool, pool.pool_id, address)
+            .await
+        {
+            Ok(active) => match (self.issuer.set_active(active), active) {
+                (true, false) => tracing::error!(
+                    issuer = %address,
+                    pool_id = %pool.pool_id,
+                    "the issuer key is no longer an active issuer of the pool: signing stops"
+                ),
+                (false, true) => tracing::info!(
+                    issuer = %address,
+                    pool_id = %pool.pool_id,
+                    "the issuer key is an active issuer of the pool again: signing resumes"
+                ),
+                _ => {}
+            },
+            Err(e) => tracing::warn!("issuer check failed, keeping the last answer: {e:#}"),
+        }
+    }
 }
 
 // By hand: the clock is a trait object.
@@ -67,13 +100,13 @@ pub async fn build(cfg: &OnrampConfig, http: reqwest::Client) -> anyhow::Result<
 }
 
 /// Assemble `AppState` around the issuer `key`: read the payment chain's id,
-/// check that `key` may sign capabilities for the pool, build the gate, and
+/// check that `key` is an active issuer of the pool, build the gate, and
 /// render the installers.
 ///
 /// # Errors
 ///
 /// The payment-chain RPC endpoint is unreachable or failing, or the key is
-/// not one of the pool's active issuers.
+/// not one of the pool's active issuers (never named, or revoked).
 pub async fn with_key(
     cfg: &OnrampConfig,
     key: PrivateKeySigner,
@@ -89,10 +122,10 @@ pub async fn with_key(
     let issuer = Issuer::new(key, pool);
     let address = issuer.address();
     anyhow::ensure!(
-        rpc.is_issuer(pool.payment_pool, pool.pool_id, address)
+        rpc.issuer_active(pool.payment_pool, pool.pool_id, address)
             .await?,
-        "{address} is not an issuer of pool {pool_id} on PaymentPool {payment_pool} (chain \
-         {chain_id}): the pool owner names it with \
+        "{address} is not an active issuer of pool {pool_id} on PaymentPool {payment_pool} \
+         (chain {chain_id}): the pool owner names it with \
          `decdn pool set-issuer --pool-id {pool_id} --issuer {address}`",
         pool_id = pool.pool_id,
         payment_pool = pool.payment_pool,
@@ -114,6 +147,7 @@ pub async fn with_key(
     Ok(AppState {
         gate: Arc::new(gate),
         issuer: Arc::new(issuer),
+        rpc,
         grants: Arc::default(),
         terms: Terms {
             spending_cap: cfg.spending_cap,

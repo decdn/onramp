@@ -1,5 +1,6 @@
 //! The `onramp` binary: loads the `ONRAMP_*` configuration, opens the issuer
-//! key, checks it against the pool, and serves the onramp.
+//! key, checks it against the pool, and serves the onramp, rechecking the key
+//! on chain every few minutes.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -9,12 +10,12 @@ use onramp::time::{Clock, SystemClock};
 use onramp::{http, state};
 use tokio_util::sync::CancellationToken;
 
-/// Bound on every outbound call (the startup chain reads), so a hung
-/// endpoint fails startup instead of holding it.
+/// Bound on every outbound call (the payment-chain reads), so a hung
+/// endpoint fails startup or one recheck instead of holding it.
 const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often expired hand-offs and passed challenges are dropped from
-/// memory.
+/// memory, and the issuer key is rechecked on chain.
 const SWEEP_EVERY: Duration = Duration::from_mins(5);
 
 #[tokio::main]
@@ -53,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
                     let now = SystemClock.now_unix();
                     sweep_state.grants.sweep(now);
                     sweep_state.gate.sweep(now);
+                    sweep_state.recheck_issuer().await;
                 }
             }
         }

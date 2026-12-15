@@ -44,7 +44,7 @@ async fn build_refuses_a_key_that_is_not_an_issuer_and_says_how_to_name_it() {
         .unwrap()
         .to_string();
     let address = test_issuer_key().address().to_string();
-    assert!(err.contains("is not an issuer"), "{err}");
+    assert!(err.contains("is not an active issuer"), "{err}");
     assert!(
         err.contains(&format!(
             "decdn pool set-issuer --pool-id {TEST_POOL_ID} --issuer {address}"
@@ -53,15 +53,32 @@ async fn build_refuses_a_key_that_is_not_an_issuer_and_says_how_to_name_it() {
     );
 }
 
+/// A revoked key still verifies on chain until its dispute window ends, but
+/// what it signs dies with the window, so the onramp does not start on it.
 #[tokio::test]
-async fn build_refuses_an_unreachable_rpc_and_names_it() {
+async fn build_refuses_a_revoked_key_in_its_dispute_window() {
+    let (_, url) = FakeRpc::start(RpcMode::Revoked).await;
     let mut cfg = test_config();
-    cfg.pool_rpc_url = "http://127.0.0.1:1".into();
+    cfg.pool_rpc_url = url;
     let err = state::with_key(&cfg, test_issuer_key(), reqwest::Client::new())
         .await
         .err()
-        .unwrap();
-    assert!(err.to_string().contains("http://127.0.0.1:1"), "{err}");
+        .unwrap()
+        .to_string();
+    assert!(err.contains("is not an active issuer"), "{err}");
+}
+
+#[tokio::test]
+async fn build_refuses_an_unreachable_rpc_and_names_its_host_alone() {
+    let mut cfg = test_config();
+    cfg.pool_rpc_url = "http://127.0.0.1:1/v2/SECRET-KEY".into();
+    let err = state::with_key(&cfg, test_issuer_key(), reqwest::Client::new())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("127.0.0.1:1"), "{err}");
+    assert!(!err.contains("SECRET"), "{err}");
 }
 
 #[tokio::test]

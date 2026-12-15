@@ -103,23 +103,26 @@ pub async fn serve(app: Router) -> String {
     url
 }
 
-/// How a [`FakeRpc`] answers `isIssuer`.
+/// How a [`FakeRpc`] answers `issuerValidUntil`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RpcMode {
-    /// `true`: the key is an active issuer.
+    /// `type(uint64).max`: the key is an active issuer.
     Issuer = 0,
-    /// `false`: the key is not, or no longer, an issuer.
+    /// `0`: the key was never named.
     NotIssuer = 1,
     /// A JSON-RPC error, as for a reverted call.
     Error = 2,
     /// `0x`: no contract at the address.
     Empty = 3,
+    /// A finite time far ahead: the key is revoked and inside its dispute
+    /// window, so `isIssuer` still reads `true`.
+    Revoked = 4,
 }
 
 /// A payment-chain JSON-RPC endpoint, in memory: `eth_chainId` reports
-/// [`TEST_POOL_CHAIN_ID`], and `eth_call` answers `isIssuer` as its mode
-/// says. It records the last `eth_call` it was sent.
+/// [`TEST_POOL_CHAIN_ID`], and `eth_call` answers `issuerValidUntil` as its
+/// mode says. It records the last `eth_call` it was sent.
 #[derive(Debug)]
 pub struct FakeRpc {
     mode: AtomicU8,
@@ -152,11 +155,17 @@ impl FakeRpc {
         self.called.load(Ordering::SeqCst)
     }
 
+    /// Answer as `mode` from now on.
+    pub fn set_mode(&self, mode: RpcMode) {
+        self.mode.store(mode as u8, Ordering::SeqCst);
+    }
+
     fn mode(&self) -> RpcMode {
         match self.mode.load(Ordering::SeqCst) {
             0 => RpcMode::Issuer,
             1 => RpcMode::NotIssuer,
             2 => RpcMode::Error,
+            4 => RpcMode::Revoked,
             _ => RpcMode::Empty,
         }
     }
@@ -170,8 +179,9 @@ async fn fake_rpc(State(rpc): State<Arc<FakeRpc>>, Json(req): Json<Value>) -> Re
         Some("eth_call") => {
             *rpc.last_call.lock().unwrap() = Some(req["params"].clone());
             match rpc.mode() {
-                RpcMode::Issuer => json!(format!("0x{}", "0".repeat(63) + "1")),
-                RpcMode::NotIssuer => json!(format!("0x{}", "0".repeat(64))),
+                RpcMode::Issuer => json!(format!("0x{:064x}", u64::MAX)),
+                RpcMode::NotIssuer => json!(format!("0x{:064x}", 0)),
+                RpcMode::Revoked => json!(format!("0x{:064x}", 4_102_444_800_u64)),
                 RpcMode::Empty => json!("0x"),
                 RpcMode::Error => {
                     return Json(json!({
@@ -258,7 +268,7 @@ pub fn proof_for(state: &AppState, client: Address) -> String {
 /// How [`app_state_with_options`] sets up its fake.
 #[derive(Debug)]
 pub struct FakeOptions {
-    /// How the [`FakeRpc`] answers `isIssuer`.
+    /// How the [`FakeRpc`] answers `issuerValidUntil`.
     pub rpc: RpcMode,
     /// The configuration the state is built from; its pool RPC URL is
     /// replaced with the fake's.
